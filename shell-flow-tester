@@ -1,0 +1,221 @@
+#!/usr/bin/python3
+"""Open a temporary browser in the current terminal, locally or over SSH."""
+
+import argparse
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import tty
+
+from terminal_io import CSI, KITTY_DELETE, ST, Input, Layout, capabilities, draw_image, position
+from wire import FrameReader
+
+
+HERE = Path(__file__).resolve().parent
+START = CSI + b"?1049h" + CSI + b"?25l" + CSI + b"?1003h" + CSI + b"?1006h"
+STOP = b"\x18" + ST + CSI + b"?1006l" + CSI + b"?1003l" + CSI + b"0m" + CSI + b"?25h" + CSI + b"?1049l"
+
+
+@contextmanager
+def raw_terminal():
+    fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+    settings = termios.tcgetattr(fd)
+    try:
+        tty.setraw(fd)
+        yield fd
+    finally:
+        try:
+            termios.tcsetattr(fd, termios.TCSANOW, settings)
+        finally:
+            os.close(fd)
+
+
+@contextmanager
+def browser_session(options, log):
+    with tempfile.TemporaryDirectory(prefix="shell-flow-") as runtime:
+        env = os.environ.copy()
+        for name in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS"):
+            env.pop(name, None)
+        env.update(
+            HOME=runtime, XDG_RUNTIME_DIR=runtime, XDG_CONFIG_HOME=f"{runtime}/config",
+            XDG_CACHE_HOME=f"{runtime}/cache", XDG_DATA_HOME=f"{runtime}/data",
+            GDK_BACKEND="x11", LIBGL_ALWAYS_SOFTWARE="1", WEBKIT_DISABLE_DMABUF_RENDERER="1",
+            NO_AT_BRIDGE="1", GIO_USE_VFS="local",
+        )
+        client, server = socket.socketpair()
+        with client, server:
+            command = [
+                "dbus-run-session", "--", "xvfb-run", "-a", "-s",
+                "-screen 0 800x480x24 -nolisten tcp -noreset", "/usr/bin/python3",
+                str(HERE / "browser.py"),
+            ]
+            if options.fixture:
+                command.append("--fixture")
+            worker = subprocess.Popen(command, stdin=server, stdout=subprocess.DEVNULL,
+                                      stderr=log if log is not None else subprocess.DEVNULL,
+                                      env=env, start_new_session=True)
+            server.close()
+            client.setblocking(False)
+            try:
+                yield client
+            finally:
+                client.close()
+                try:
+                    worker.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    for sig in (signal.SIGTERM, signal.SIGKILL):
+                        try:
+                            os.killpg(worker.pid, sig)
+                        except ProcessLookupError:
+                            break
+                        try:
+                            worker.wait(timeout=2)
+                            break
+                        except subprocess.TimeoutExpired:
+                            continue
+                    worker.wait()
+
+
+def chrome(layout, renderer, fixture, loading):
+    if layout is None:
+        return CSI + b"2J" + CSI + b"HResize the terminal or press Ctrl+Q."
+    title = "Local browser check" if fixture else "Microsoft work or school sign-in"
+    first_line = f"{title}  [{renderer}]".encode()[:layout.screen_cols]
+    status = b"Starting browser..." if loading else b"Click, type or scroll in the page  |  Ctrl+Q: done"
+    return (CSI + b"2J" + position(0, 0) + first_line +
+            position(layout.screen_rows - 1, 0) + status[:layout.screen_cols])
+
+
+def run(fd, browser, renderer, cell, fixture, stopped):
+    reader = FrameReader()
+    keys = Input()
+    pending_input = bytearray()
+    output = memoryview(b"")
+    latest = None
+    layout = Layout.for_terminal(fd, cell)
+    repaint = False
+    clear = True
+    last_draw = 0.0
+    while not stopped() and not keys.done:
+        now = time.monotonic()
+        current_layout = Layout.for_terminal(fd, cell)
+        if current_layout != layout:
+            layout, clear = current_layout, True
+            repaint = latest is not None
+        if not output and (clear or (repaint and layout and now - last_draw >= 0.10)):
+            block = b""
+            if clear:
+                if renderer == "kitty":
+                    block += KITTY_DELETE
+                block += chrome(layout, renderer, fixture, latest is None)
+                clear = False
+            if repaint and layout:
+                block += draw_image(latest, layout, renderer)
+                repaint = False
+                last_draw = now
+            output = memoryview(block)
+
+        writers = ([fd] if output else []) + ([browser] if pending_input else [])
+        readable, writable, _ = select.select([fd, browser], writers, [], 0.05)
+        if fd in readable:
+            try:
+                data = os.read(fd, 4096)
+            except BlockingIOError:
+                data = None
+            if data == b"":
+                break
+        else:
+            data = None
+        pending_input.extend(keys.feed(data or b"", layout, time.monotonic()))
+        if keys.done:
+            break
+        if len(pending_input) > 65536:
+            raise RuntimeError("Browser input queue stopped draining.")
+        if browser in readable:
+            try:
+                data = browser.recv(65536)
+            except BlockingIOError:
+                data = None
+            if data == b"":
+                raise RuntimeError("The browser process closed. Try --debug for startup messages.")
+            if data:
+                png = reader.feed(data)
+                if png is not None:
+                    if latest is None:
+                        clear = True
+                    latest = png
+                    repaint = True
+        if fd in writable and output:
+            try:
+                output = output[os.write(fd, output):]
+            except BlockingIOError:
+                pass
+        if browser in writable and pending_input:
+            try:
+                del pending_input[:browser.send(pending_input)]
+            except BlockingIOError:
+                pass
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--renderer", choices=("auto", "kitty", "sixel", "ansi"), default="auto",
+                        help="terminal graphics protocol (default: detect, then ANSI fallback)")
+    parser.add_argument("--fixture", action="store_true", help="show a local interactive test page")
+    parser.add_argument("--debug", action="store_true", help="show browser startup and load errors")
+    args = parser.parse_args()
+    if os.geteuid() == 0:
+        parser.error("run this experiment as a regular user with a controlling terminal")
+    if args.renderer == "sixel" and not shutil.which("img2sixel"):
+        parser.error("--renderer sixel requires img2sixel from libsixel-bin")
+    interrupted = False
+
+    def stop(_signal, _frame):
+        nonlocal interrupted
+        interrupted = True
+
+    for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, stop)
+    log = tempfile.TemporaryFile() if args.debug else None
+    try:
+        with raw_terminal() as fd:
+            renderer, cell = capabilities(fd, args.renderer)
+            if interrupted:
+                return 0
+            try:
+                os.write(fd, START)
+                os.set_blocking(fd, False)
+                with browser_session(args, log) as browser:
+                    run(fd, browser, renderer, cell, args.fixture, lambda: interrupted)
+            finally:
+                os.set_blocking(fd, True)
+                try:
+                    reset = b"\x18" + ST + KITTY_DELETE if renderer == "kitty" else b""
+                    os.write(fd, reset + STOP)
+                except OSError:
+                    if not interrupted:
+                        raise
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        print(f"shell-flow-tester: {error}", file=sys.stderr)
+        return 1
+    finally:
+        if log is not None:
+            with log:
+                size = log.seek(0, os.SEEK_END)
+                log.seek(max(0, size - 16384))
+                message = log.read().decode(errors="replace")
+                sys.stderr.write("".join(c if c.isprintable() or c in "\n\t" else "?" for c in message))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

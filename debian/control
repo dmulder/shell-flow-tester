@@ -1,0 +1,16 @@
+Source: shell-flow-tester
+Section: utils
+Priority: optional
+Maintainer: Shell Flow Tester contributors <noreply@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.6.2
+Rules-Requires-Root: no
+
+Package: shell-flow-tester
+Architecture: all
+Depends: ${misc:Depends}, ca-certificates, dbus-daemon, gir1.2-gtk-3.0,
+ gir1.2-webkit2-4.1, libsixel-bin, python3, python3-gi, python3-pil, python3-xlib,
+ xauth, xvfb
+Description: interactive terminal browser experiment for Microsoft sign-in
+ Streams a temporary WebKit session as terminal graphics and accepts
+ terminal keyboard and mouse events, including over an SSH PTY.

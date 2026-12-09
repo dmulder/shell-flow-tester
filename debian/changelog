@@ -1,0 +1,5 @@
+shell-flow-tester (0.1.0-1) noble; urgency=medium
+
+  * Stream an interactive WebKit session through local and SSH terminals.
+
+ -- Shell Flow Tester contributors <noreply@users.noreply.github.com>  Wed, 09 Dec 2026 00:00:00 +0000

@@ -1,0 +1,56 @@
+import base64
+import io
+import unittest
+
+from PIL import Image
+
+from terminal_io import Input, Layout, draw_image, kitty_image
+from wire import FRAME_LENGTH, INPUT, KEY, PRESS, RELEASE, FrameReader
+
+
+class IoTests(unittest.TestCase):
+    def test_partial_frames_and_latest_frame(self):
+        reader = FrameReader()
+        frame = FRAME_LENGTH.pack(3) + b"one" + FRAME_LENGTH.pack(3) + b"two"
+        self.assertIsNone(reader.feed(frame[:6]))
+        self.assertEqual(reader.feed(frame[6:]), b"two")
+        with self.assertRaises(ValueError):
+            reader.feed(FRAME_LENGTH.pack(0))
+
+    def test_split_mouse_sequence_keyboard_and_quit(self):
+        mouse = Input()
+        layout = Layout.fit(100, 34, 8, 16)
+        self.assertEqual((layout.left, layout.top, layout.cols, layout.rows), (0, 2, 100, 30))
+        self.assertFalse(mouse.feed(b"\x1b[<0;11;", layout, 0.0))
+        self.assertEqual(mouse.feed(b"9M\x1b[<0;11;9mT", layout, 0.04),
+                         INPUT.pack(PRESS, 1, 84, 104) + INPUT.pack(RELEASE, 1, 84, 104) +
+                         INPUT.pack(KEY, 0, 0, ord("T")))
+        self.assertFalse(mouse.feed(b"\x11", layout, 0.05))
+        self.assertTrue(mouse.done)
+
+    def test_releases_drag_outside_the_preview(self):
+        mouse = Input()
+        layout = Layout.fit(100, 34, 8, 16)
+        mouse.feed(b"\x1b[<0;11;9M", layout, 0.0)
+        self.assertEqual(mouse.feed(b"\x1b[<0;11;34m", layout, 0.01),
+                         INPUT.pack(RELEASE, 1, 84, 479))
+
+    def test_kitty_uses_inline_graphics_chunks(self):
+        png = b"example" * 1000
+        result = kitty_image(png, Layout.fit(100, 34, 8, 16))
+        chunks = [block.split(b";", 1)[1] for block in result.split(b"\x1b_G")[2:]]
+        self.assertEqual(base64.b64decode(b"".join(chunk.removesuffix(b"\x1b\\") for chunk in chunks)), png)
+        self.assertTrue(all(len(chunk) <= 4098 for chunk in chunks))
+
+    def test_sixel_and_ansi_generate_real_terminal_sequences(self):
+        png = io.BytesIO()
+        Image.new("RGB", (800, 480), (234, 48, 57)).save(png, format="PNG")
+        layout = Layout.fit(60, 22, 8, 16)
+        self.assertIn(b"\x1bP", draw_image(png.getvalue(), layout, "sixel"))
+        ansi = draw_image(png.getvalue(), layout, "ansi")
+        self.assertIn(b"\x1b[38;2;232;48;56m", ansi)
+        self.assertIn("▀".encode(), ansi)
+
+
+if __name__ == "__main__":
+    unittest.main()
