@@ -1,12 +1,12 @@
 #!/usr/bin/python3
 """Serve one browser session on the connected Unix socket on stdin."""
 
+import argparse
 import html
 import io
 import logging
 import os
 import socket
-import sys
 
 import gi
 
@@ -18,7 +18,7 @@ from Xlib import X, XK, display
 from Xlib.ext import xtest
 
 
-from wire import FRAME_LENGTH, HEIGHT, INPUT, KEY, MOVE, PRESS, RELEASE, WIDTH
+from wire import FRAME_LENGTH, HEIGHT, INPUT, KEY, MAX_ZOOM, MIN_ZOOM, MOVE, PRESS, RELEASE, WIDTH, ZOOM
 
 
 MICROSOFT_URL = "https://myaccount.microsoft.com/"
@@ -39,10 +39,12 @@ document.querySelector('input').oninput = e => {
 
 
 class Browser:
-    def __init__(self, connection, fixture):
+    def __init__(self, connection, options):
         self.connection = connection
         self.connection.setblocking(False)
-        self.fixture = fixture
+        self.fixture = options.fixture
+        self.width, self.height = options.width, options.height
+        self.zoom = options.zoom
         self.fallback_page = False
         self.received = bytearray()
         self.pending = memoryview(b"")
@@ -64,12 +66,13 @@ class Browser:
                                (X.Mod1Mask, "Alt_L"))
         }
         self.window = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
-        self.window.set_default_size(WIDTH, HEIGHT)
+        self.window.set_default_size(self.width, self.height)
         self.window.set_decorated(False)
         self.window.set_resizable(False)
         self.window.move(0, 0)
         self.webview = WebKit2.WebView.new_with_context(WebKit2.WebContext.new_ephemeral())
         self.webview.get_settings().set_enable_developer_extras(False)
+        self.webview.set_zoom_level(self.zoom / 100)
         self.webview.connect("decide-policy", self.navigation)
         self.webview.connect("load-failed", self.load_failed)
         self.webview.connect("permission-request", self.deny_permission)
@@ -147,7 +150,11 @@ class Browser:
         if kind == KEY:
             self.key(y_or_key, value)
             return
-        if kind not in (MOVE, PRESS, RELEASE) or x >= WIDTH or y_or_key >= HEIGHT:
+        if kind == ZOOM:
+            if MIN_ZOOM <= y_or_key <= MAX_ZOOM:
+                self.webview.set_zoom_level(y_or_key / 100)
+            return
+        if kind not in (MOVE, PRESS, RELEASE) or x >= self.width or y_or_key >= self.height:
             return
         xtest.fake_input(self.x11, X.MotionNotify, x=x, y=y_or_key)
         if kind == PRESS and 1 <= value <= 7 and value not in self.buttons:
@@ -186,11 +193,11 @@ class Browser:
         if self.pending:
             return GLib.SOURCE_CONTINUE
         try:
-            capture = self.root.get_image(0, 0, WIDTH, HEIGHT, X.ZPixmap, 0xffffffff)
+            capture = self.root.get_image(0, 0, self.width, self.height, X.ZPixmap, 0xffffffff)
             # Xvfb uses BGRX for its little-endian 24-bit screen.
             if capture.data != self.previous:
                 self.previous = capture.data
-                image = Image.frombytes("RGB", (WIDTH, HEIGHT), capture.data, "raw", "BGRX")
+                image = Image.frombytes("RGB", (self.width, self.height), capture.data, "raw", "BGRX")
                 encoded = io.BytesIO()
                 image.save(encoded, format="PNG", compress_level=1)
                 self.send_frame(encoded.getvalue())
@@ -226,8 +233,14 @@ class Browser:
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--fixture", action="store_true")
+    parser.add_argument("--width", type=int, default=WIDTH)
+    parser.add_argument("--height", type=int, default=HEIGHT)
+    parser.add_argument("--zoom", type=int, default=100)
+    options = parser.parse_args()
     with socket.socket(fileno=os.dup(0)) as peer:
-        browser = Browser(peer, fixture=sys.argv[1:] == ["--fixture"])
+        browser = Browser(peer, options)
         browser.open()
         Gtk.main()
         if browser.window:

@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import contextmanager
+import errno
 import os
 from pathlib import Path
 import select
@@ -17,7 +18,11 @@ import time
 import tty
 
 from terminal_io import CSI, KITTY_DELETE, ST, Input, Layout, capabilities, draw_image, position
-from wire import FrameReader
+from wire import FrameReader, HEIGHT, INPUT, MAX_ZOOM, MIN_ZOOM, WIDTH, ZOOM
+
+
+VIEWPORTS = {"standard": (WIDTH, HEIGHT), "compact": (560, 420)}
+TEXT_RENDERERS = ("quadrant", "ansi")
 
 
 HERE = Path(__file__).resolve().parent
@@ -27,7 +32,15 @@ STOP = b"\x18" + ST + CSI + b"?1006l" + CSI + b"?1003l" + CSI + b"0m" + CSI + b"
 
 @contextmanager
 def raw_terminal():
-    fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+    try:
+        fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+    except OSError as error:
+        if error.errno not in (errno.ENXIO, errno.ENODEV, errno.ENOTTY):
+            raise
+        raise RuntimeError(
+            "A terminal is required. For SSH, allocate one with "
+            "'ssh -t user@host shell-flow-tester --fixture'."
+        ) from error
     settings = termios.tcgetattr(fd)
     try:
         tty.setraw(fd)
@@ -40,7 +53,7 @@ def raw_terminal():
 
 
 @contextmanager
-def browser_session(options, log):
+def browser_session(options, log, size, zoom):
     with tempfile.TemporaryDirectory(prefix="shell-flow-") as runtime:
         env = os.environ.copy()
         for name in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS"):
@@ -55,8 +68,9 @@ def browser_session(options, log):
         with client, server:
             command = [
                 "dbus-run-session", "--", "xvfb-run", "-a", "-s",
-                "-screen 0 800x480x24 -nolisten tcp -noreset", "/usr/bin/python3",
-                str(HERE / "browser.py"),
+                f"-screen 0 {size[0]}x{size[1]}x24 -nolisten tcp -noreset", "/usr/bin/python3",
+                str(HERE / "browser.py"), "--width", str(size[0]), "--height", str(size[1]),
+                "--zoom", str(zoom),
             ]
             if options.fixture:
                 command.append("--fixture")
@@ -85,38 +99,40 @@ def browser_session(options, log):
                     worker.wait()
 
 
-def chrome(layout, renderer, fixture, loading):
+def chrome(layout, renderer, fixture, loading, zoom):
     if layout is None:
         return CSI + b"2J" + CSI + b"HResize the terminal or press Ctrl+Q."
     title = "Local browser check" if fixture else "Microsoft work or school sign-in"
-    first_line = f"{title}  [{renderer}]".encode()[:layout.screen_cols]
-    status = b"Starting browser..." if loading else b"Click, type or scroll in the page  |  Ctrl+Q: done"
+    first_line = (f"{title}  [{renderer}]  "
+                  f"{layout.frame_width}x{layout.frame_height}  Zoom {zoom}%").encode()[:layout.screen_cols]
+    status = b"Starting browser..." if loading else b"Ctrl+Q: done | F2: renderer | F3/F4: zoom +/-"
     return (CSI + b"2J" + position(0, 0) + first_line +
             position(layout.screen_rows - 1, 0) + status[:layout.screen_cols])
 
 
-def run(fd, browser, renderer, cell, fixture, stopped):
+def run(fd, browser, renderer, cell, fixture, size, zoom, stopped):
     reader = FrameReader()
     keys = Input()
     pending_input = bytearray()
     output = memoryview(b"")
     latest = None
-    layout = Layout.for_terminal(fd, cell)
+    layout = Layout.for_terminal(fd, cell, size)
+    renderers = TEXT_RENDERERS if renderer in TEXT_RENDERERS else (renderer, *TEXT_RENDERERS)
     repaint = False
     clear = True
     last_draw = 0.0
     while not stopped() and not keys.done:
         now = time.monotonic()
-        current_layout = Layout.for_terminal(fd, cell)
+        current_layout = Layout.for_terminal(fd, cell, size)
         if current_layout != layout:
             layout, clear = current_layout, True
             repaint = latest is not None
         if not output and (clear or (repaint and layout and now - last_draw >= 0.10)):
             block = b""
             if clear:
-                if renderer == "kitty":
+                if "kitty" in renderers:
                     block += KITTY_DELETE
-                block += chrome(layout, renderer, fixture, latest is None)
+                block += chrome(layout, renderer, fixture, latest is None, zoom)
                 clear = False
             if repaint and layout:
                 block += draw_image(latest, layout, renderer)
@@ -138,6 +154,18 @@ def run(fd, browser, renderer, cell, fixture, stopped):
         pending_input.extend(keys.feed(data or b"", layout, time.monotonic()))
         if keys.done:
             break
+        for action in keys.actions:
+            if action == 0xffbf:
+                renderer = renderers[(renderers.index(renderer) + 1) % len(renderers)]
+                clear, repaint = True, latest is not None
+            elif latest is not None:
+                amount = 25 if action == 0xffc0 else -25
+                new_zoom = max(MIN_ZOOM, min(MAX_ZOOM, zoom + amount))
+                if new_zoom != zoom:
+                    zoom = new_zoom
+                    pending_input.extend(INPUT.pack(ZOOM, 0, 0, zoom))
+                    clear, repaint = True, True
+        keys.actions.clear()
         if len(pending_input) > 65536:
             raise RuntimeError("Browser input queue stopped draining.")
         if browser in readable:
@@ -166,16 +194,31 @@ def run(fd, browser, renderer, cell, fixture, stopped):
                 pass
 
 
+def zoom_percent(value):
+    try:
+        number = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("zoom must be a whole-number percentage") from error
+    if not MIN_ZOOM <= number <= MAX_ZOOM:
+        raise argparse.ArgumentTypeError(f"zoom must be from {MIN_ZOOM} to {MAX_ZOOM}")
+    return number
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--renderer", choices=("auto", "kitty", "sixel", "ansi"), default="auto",
-                        help="terminal graphics protocol (default: detect, then ANSI fallback)")
+    parser.add_argument("--renderer", choices=("auto", "kitty", "sixel", *TEXT_RENDERERS), default="auto",
+                        help="terminal graphics protocol (default: detect, then ANSI quadrants)")
+    parser.add_argument("--viewport", choices=tuple(VIEWPORTS),
+                        help="browser size (default: compact for ANSI, standard for image protocols)")
+    parser.add_argument("--zoom", type=zoom_percent, metavar="PERCENT",
+                        help="browser page zoom (default: 125 for ANSI, 100 for image protocols)")
+    parser.add_argument("--diagnose", action="store_true", help="show terminal capabilities without opening a browser")
     parser.add_argument("--fixture", action="store_true", help="show a local interactive test page")
     parser.add_argument("--debug", action="store_true", help="show browser startup and load errors")
     args = parser.parse_args()
     if os.geteuid() == 0:
         parser.error("run this experiment as a regular user with a controlling terminal")
-    if args.renderer == "sixel" and not shutil.which("img2sixel"):
+    if args.renderer == "sixel" and not args.diagnose and not shutil.which("img2sixel"):
         parser.error("--renderer sixel requires img2sixel from libsixel-bin")
     interrupted = False
 
@@ -188,22 +231,31 @@ def main():
     log = tempfile.TemporaryFile() if args.debug else None
     try:
         with raw_terminal() as fd:
-            renderer, cell = capabilities(fd, args.renderer)
+            renderer, cell, kitty, sixel = capabilities(fd, "auto" if args.diagnose else args.renderer)
             if interrupted:
                 return 0
-            try:
-                os.write(fd, START)
-                os.set_blocking(fd, False)
-                with browser_session(args, log) as browser:
-                    run(fd, browser, renderer, cell, args.fixture, lambda: interrupted)
-            finally:
-                os.set_blocking(fd, True)
+            text_mode = renderer in TEXT_RENDERERS
+            size = VIEWPORTS[args.viewport or ("compact" if text_mode else "standard")]
+            zoom = args.zoom or (125 if text_mode else 100)
+            if not args.diagnose:
                 try:
-                    reset = b"\x18" + ST + KITTY_DELETE if renderer == "kitty" else b""
-                    os.write(fd, reset + STOP)
-                except OSError:
-                    if not interrupted:
-                        raise
+                    os.write(fd, START)
+                    os.set_blocking(fd, False)
+                    with browser_session(args, log, size, zoom) as browser:
+                        run(fd, browser, renderer, cell, args.fixture, size, zoom, lambda: interrupted)
+                finally:
+                    os.set_blocking(fd, True)
+                    try:
+                        reset = b"\x18" + ST + KITTY_DELETE if renderer == "kitty" else b""
+                        os.write(fd, reset + STOP)
+                    except OSError:
+                        if not interrupted:
+                            raise
+        if args.diagnose:
+            print(f"Selected renderer: {renderer}")
+            print(f"Kitty graphics reply: {'yes' if kitty else 'no'}")
+            print(f"SIXEL advertised: {'yes' if sixel else 'no'}")
+            print(f"Browser defaults: {size[0]}x{size[1]} at {zoom}% zoom")
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"shell-flow-tester: {error}", file=sys.stderr)
         return 1

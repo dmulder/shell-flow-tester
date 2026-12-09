@@ -6,8 +6,9 @@ WIDTH, HEIGHT = 800, 480
 FRAME_LENGTH = struct.Struct("!I")
 INPUT = struct.Struct("!BBHI")
 MAX_FRAME = 2 * 1024 * 1024
-MOVE, PRESS, RELEASE, KEY = range(1, 5)
+MOVE, PRESS, RELEASE, KEY, ZOOM = range(1, 6)
 SHIFT, CTRL, ALT = 1, 4, 8
+MIN_ZOOM, MAX_ZOOM = 50, 250
 
 
 class FrameReader:

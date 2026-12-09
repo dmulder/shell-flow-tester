@@ -4,7 +4,7 @@ import unittest
 
 from PIL import Image
 
-from terminal_io import Input, Layout, draw_image, kitty_image
+from terminal_io import Input, Layout, draw_image, kitty_image, quadrant_cell
 from wire import FRAME_LENGTH, INPUT, KEY, PRESS, RELEASE, FrameReader
 
 
@@ -41,6 +41,16 @@ class IoTests(unittest.TestCase):
         chunks = [block.split(b";", 1)[1] for block in result.split(b"\x1b_G")[2:]]
         self.assertEqual(base64.b64decode(b"".join(chunk.removesuffix(b"\x1b\\") for chunk in chunks)), png)
         self.assertTrue(all(len(chunk) <= 4098 for chunk in chunks))
+
+    def test_quadrants_use_four_samples_and_preserve_diagonals(self):
+        black, white = (0, 0, 0), (255, 255, 255)
+        self.assertEqual(quadrant_cell((black, white, white, black)), (9, black, white))
+
+    def test_compact_viewport_maps_mouse_to_smaller_browser(self):
+        layout = Layout.fit(100, 34, 8, 16, (560, 420))
+        self.assertEqual((layout.frame_width, layout.frame_height), (560, 420))
+        end = layout.point(layout.left + layout.cols, layout.top + layout.rows)
+        self.assertTrue(550 < end[0] < 560 and 410 < end[1] < 420)
 
     def test_sixel_and_ansi_generate_real_terminal_sequences(self):
         png = io.BytesIO()

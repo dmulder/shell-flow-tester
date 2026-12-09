@@ -1,3 +1,11 @@
+shell-flow-tester (0.1.1-1) noble; urgency=medium
+
+  * Add a compact browser viewport, live page zoom, and ANSI quadrants.
+  * Add an interactive renderer comparison and terminal capability report.
+  * Explain how to allocate a PTY when SSH starts the command without one.
+
+ -- Shell Flow Tester contributors <noreply@users.noreply.github.com>  Wed, 09 Dec 2026 00:00:00 +0000
+
 shell-flow-tester (0.1.0-1) noble; urgency=medium
 
   * Stream an interactive WebKit session through local and SSH terminals.

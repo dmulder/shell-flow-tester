@@ -14,7 +14,7 @@ import subprocess
 import termios
 import time
 
-from PIL import Image
+from PIL import Image, ImageFilter
 
 from wire import ALT, CTRL, HEIGHT, INPUT, KEY, MOVE, PRESS, RELEASE, SHIFT, WIDTH
 
@@ -27,9 +27,11 @@ MOUSE = re.compile(rb"\x1b\[<(\d{1,4});(\d{1,5});(\d{1,5})([Mm])")
 CSI_EVENT = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
 DEVICE_ATTRIBUTES = re.compile(rb"\x1b\[\?([\d;]+)c")
 CELL_SIZE = re.compile(rb"\x1b\[6;(\d{1,4});(\d{1,4})t")
+FUNCTION_KEYS = {ord("Q"): 0xffbf, ord("R"): 0xffc0, ord("S"): 0xffc1}
 CURSOR_KEYS = dict(zip(b"ABCDHF", (0xff52, 0xff54, 0xff53, 0xff51, 0xff50, 0xff57)))
 TILDE_KEYS = {1: 0xff50, 2: 0xff63, 3: 0xffff, 4: 0xff57,
-              5: 0xff55, 6: 0xff56, 7: 0xff50, 8: 0xff57}
+              5: 0xff55, 6: 0xff56, 7: 0xff50, 8: 0xff57,
+              12: 0xffbf, 13: 0xffc0, 14: 0xffc1}
 SIMPLE_KEYS = {8: 0xff08, 9: 0xff09, 10: 0xff0d, 13: 0xff0d, 127: 0xff08}
 
 
@@ -49,19 +51,16 @@ def capabilities(fd, requested):
         if not data:
             break
         response += data
+    kitty = bool(re.search(rb"\x1b_G[^;]*i=31[^;]*;OK\x1b\\", response))
+    sixel = any(b"4" in match.split(b";") for match in DEVICE_ATTRIBUTES.findall(response))
     if requested == "auto":
-        if re.search(rb"\x1b_G[^;]*i=31[^;]*;OK\x1b\\", response):
-            requested = "kitty"
-        elif any(b"4" in match.split(b";") for match in DEVICE_ATTRIBUTES.findall(response)) and shutil.which("img2sixel"):
-            requested = "sixel"
-        else:
-            requested = "ansi"
+        requested = "kitty" if kitty else "sixel" if sixel and shutil.which("img2sixel") else "quadrant"
     cell = CELL_SIZE.search(response)
     if cell:
         height, width = (int(value) for value in cell.groups())
         if 1 <= width <= 256 and 1 <= height <= 256:
-            return requested, (width, height)
-    return requested, (8, 16)
+            return requested, (width, height), kitty, sixel
+    return requested, (8, 16), kitty, sixel
 
 
 @dataclass(frozen=True)
@@ -74,33 +73,37 @@ class Layout:
     pixel_height: int
     screen_cols: int
     screen_rows: int
+    frame_width: int = WIDTH
+    frame_height: int = HEIGHT
 
     @classmethod
-    def fit(cls, cols, rows, cell_width, cell_height):
+    def fit(cls, cols, rows, cell_width, cell_height, size=(WIDTH, HEIGHT)):
         if cols < 16 or rows < 9:
             return None
         available_rows = rows - 3
-        factor = min(cols * cell_width / WIDTH, available_rows * cell_height / HEIGHT, 3)
-        image_cols = max(1, min(cols, math.floor(factor * WIDTH / cell_width + 1e-6)))
-        image_rows = max(1, min(available_rows, math.floor(factor * HEIGHT / cell_height + 1e-6)))
+        width, height = size
+        factor = min(cols * cell_width / width, available_rows * cell_height / height, 4)
+        image_cols = max(1, min(cols, math.floor(factor * width / cell_width + 1e-6)))
+        image_rows = max(1, min(available_rows, math.floor(factor * height / cell_height + 1e-6)))
         return cls((cols - image_cols) // 2, 2 + (available_rows - image_rows) // 2,
                    image_cols, image_rows, math.floor(image_cols * cell_width),
-                   math.floor(image_rows * cell_height), cols, rows)
+                   math.floor(image_rows * cell_height), cols, rows, width, height)
 
     @classmethod
-    def for_terminal(cls, fd, cell):
+    def for_terminal(cls, fd, cell, size=(WIDTH, HEIGHT)):
         rows, cols, xpixels, ypixels = struct.unpack("HHHH", fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\0" * 8))
         if cols and rows and xpixels >= cols and ypixels >= rows:
             cell = xpixels / cols, ypixels / rows
-        return cls.fit(cols, rows, *cell)
+        return cls.fit(cols, rows, *cell, size)
 
     def point(self, col, row, clamp=False):
         # SGR mouse coordinates start at 1. Use the center of each cell.
         x, y = col - 1 - self.left, row - 1 - self.top
         if not clamp and not (0 <= x < self.cols and 0 <= y < self.rows):
             return None
-        return (max(0, min(WIDTH - 1, math.floor((x + 0.5) * WIDTH / self.cols))),
-                max(0, min(HEIGHT - 1, math.floor((y + 0.5) * HEIGHT / self.rows))))
+        px = math.floor((x + 0.5) * self.frame_width / self.cols)
+        py = math.floor((y + 0.5) * self.frame_height / self.rows)
+        return (max(0, min(self.frame_width - 1, px)), max(0, min(self.frame_height - 1, py)))
 
 
 class Input:
@@ -109,6 +112,7 @@ class Input:
         self.buttons = set()
         self.pending_since = None
         self.done = False
+        self.actions = []
 
     def feed(self, data, layout, now):
         self.buffer.extend(data)
@@ -128,7 +132,9 @@ class Input:
                     output.extend(self.mouse(mouse, layout))
             else:
                 key = key_event(token)
-                if key:
+                if key and key[1] == 0 and key[0] in FUNCTION_KEYS.values():
+                    self.actions.append(key[0])
+                elif key:
                     output.extend(INPUT.pack(KEY, key[1], 0, key[0]))
         return output
 
@@ -202,6 +208,8 @@ def key_event(token):
         if len(params) > 1 and params[-1].isdigit():
             bits = int(params[-1]) - 1
             modifier = (SHIFT if bits & 1 else 0) | (ALT if bits & 2 else 0) | (CTRL if bits & 4 else 0)
+        if token.startswith(ESC + b"O") and final in FUNCTION_KEYS:
+            return FUNCTION_KEYS[final], modifier
         if final in CURSOR_KEYS:
             return CURSOR_KEYS[final], modifier
         if final == ord("Z"):
@@ -260,15 +268,57 @@ def ansi_image(image, layout):
     return b"".join(parts)
 
 
+QUADRANTS = tuple(char.encode() for char in " ▘▝▀▖▌▞▛▗▚▐▜▄▙▟█")
+
+
+def quadrant_cell(samples):
+    # Split four pixels along the color channel with the most contrast.
+    ranges = [(min(channel), max(channel)) for channel in zip(*samples)]
+    channel = max(range(3), key=lambda index: ranges[index][1] - ranges[index][0])
+    low, high = ranges[channel]
+    if high - low < 12:
+        return 0, (0, 0, 0), samples[0]
+    threshold = (low + high) / 2
+    mask = sum(1 << index for index, rgb in enumerate(samples) if rgb[channel] < threshold)
+    groups = ([rgb for i, rgb in enumerate(samples) if mask & (1 << i)],
+              [rgb for i, rgb in enumerate(samples) if not mask & (1 << i)])
+    foreground, background = (
+        tuple(sum(channel) // len(group) for channel in zip(*group)) for group in groups
+    )
+    return mask, foreground, background
+
+
+def quadrant_image(image, layout):
+    pixels = image.resize((layout.cols * 2, layout.rows * 2), Image.Resampling.LANCZOS)
+    pixels = pixels.filter(ImageFilter.UnsharpMask(radius=0.65, percent=130, threshold=3)).load()
+    parts = []
+    for row in range(layout.rows):
+        parts.append(position(row + layout.top, layout.left))
+        previous = None
+        for col in range(layout.cols):
+            x, y = col * 2, row * 2
+            mask, foreground, background = quadrant_cell(
+                (pixels[x, y], pixels[x + 1, y], pixels[x, y + 1], pixels[x + 1, y + 1]))
+            colors = tuple(value & 248 for value in (*foreground, *background))
+            if colors != previous:
+                parts.append(("\x1b[38;2;%d;%d;%dm\x1b[48;2;%d;%d;%dm" % colors).encode())
+                previous = colors
+            parts.append(QUADRANTS[mask])
+        parts.append(CSI + b"0m")
+    return b"".join(parts)
+
+
 def draw_image(png, layout, renderer):
     if renderer == "kitty":
         return kitty_image(png, layout)
     with Image.open(io.BytesIO(png)) as source:
-        if source.size != (WIDTH, HEIGHT):
+        if source.size != (layout.frame_width, layout.frame_height):
             raise ValueError("Unexpected browser frame size")
         image = source.convert("RGB")
     if renderer == "ansi":
         return ansi_image(image, layout)
+    if renderer == "quadrant":
+        return quadrant_image(image, layout)
     # Encode direct SIXEL bytes. The terminal never needs a local image file.
     image = image.resize((layout.pixel_width, layout.pixel_height), Image.Resampling.LANCZOS)
     encoded = io.BytesIO()

@@ -117,6 +117,10 @@ class SshTest(unittest.TestCase):
             directory = Path(temporary)
             directory.chmod(0o755)
             with ssh_server(directory) as ssh:
+                missing_pty = [("-T" if item == "-tt" else item) for item in ssh]
+                result = subprocess.run([*missing_pty, CLI, "--fixture"], capture_output=True, timeout=8)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(b"allocate one with 'ssh -t", result.stderr)
                 self.exercise(ssh)
 
     def exercise(self, ssh):
@@ -130,6 +134,13 @@ class SshTest(unittest.TestCase):
             client = KittyStream(master)
             client.wait_color((237, 50, 50), (100, 300))
             self.assertTrue(client.negotiated)
+            # Change zoom over the same SSH input path. The bands move from
+            # y=255 to y=319 at 125%, and return with the zoom-out hotkey.
+            os.write(master, b"\x1bOR")
+            client.wait_color((237, 50, 50), (100, 350))
+            client.wait_color((255, 255, 255), (100, 300))
+            os.write(master, b"\x1bOS")
+            client.wait_color((237, 50, 50), (100, 300))
             os.write(master, b"\x1b[<0;11;9M\x1b[<0;11;9m")
             client.wait_color((68, 170, 102))
             os.write(master, b"\x1b[<0;11;6M\x1b[<0;11;6mTest")
