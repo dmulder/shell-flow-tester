@@ -6,7 +6,8 @@ import struct
 
 WIDTH, HEIGHT = 800, 480
 FRAME_LENGTH = struct.Struct("!I")
-TEXT_LENGTH = struct.Struct("!I")
+SCREEN_HEADER = struct.Struct("!II")
+BACKDROP_SIZE = (24, 18)
 INPUT = struct.Struct("!BBHI")
 MAX_FRAME = 2 * 1024 * 1024
 MOVE, PRESS, RELEASE, KEY, ZOOM = range(1, 6)
@@ -22,6 +23,9 @@ class PageItem:
     value: str
     target: tuple[int, int] | None
     placement: tuple[int, int] | None
+    font_height: int = 0
+    text_width: int = 0
+    ink: str = ""
 
 
 def printable(text):
@@ -36,28 +40,32 @@ def page_point(value):
     return tuple(value)
 
 
-def pack_screen(png, lines):
+def pack_screen(png, lines, backdrop=b""):
     text = json.dumps(lines, ensure_ascii=True, separators=(",", ":")).encode()
-    payload = TEXT_LENGTH.pack(len(text)) + text + png
+    payload = SCREEN_HEADER.pack(len(text), len(backdrop)) + text + backdrop + png
     return FRAME_LENGTH.pack(len(payload)) + payload
 
 
 def unpack_screen(payload):
-    if len(payload) < TEXT_LENGTH.size:
+    if len(payload) < SCREEN_HEADER.size:
         raise ValueError("Missing browser screen data")
-    end = TEXT_LENGTH.size + TEXT_LENGTH.unpack_from(payload)[0]
-    if end > len(payload):
+    text_size, backdrop_size = SCREEN_HEADER.unpack_from(payload)
+    end = SCREEN_HEADER.size + text_size
+    if backdrop_size not in (0, 3 * BACKDROP_SIZE[0] * BACKDROP_SIZE[1]) or end + backdrop_size > len(payload):
         raise ValueError("Incomplete browser page text")
-    items = json.loads(payload[TEXT_LENGTH.size:end])
+    items = json.loads(payload[SCREEN_HEADER.size:end])
     if not isinstance(items, list):
         raise ValueError("Invalid browser page text")
     clean = []
-    for kind, text, focused, value, target, placement in items:
-        if not isinstance(kind, str) or not isinstance(text, str) or not isinstance(focused, bool) or not isinstance(value, str):
+    for kind, text, focused, value, target, placement, font_height, text_width, ink in items:
+        if (not isinstance(kind, str) or not isinstance(text, str) or not isinstance(focused, bool) or
+                not isinstance(value, str) or not isinstance(ink, str) or
+                any(type(n) is not int or not 0 <= n <= 1000 for n in (font_height, text_width))):
             raise ValueError("Invalid browser page item")
         # Page content must never insert terminal control sequences, newlines, or bidi overrides.
-        clean.append(PageItem(kind, printable(text), focused, printable(value), page_point(target), page_point(placement)))
-    return payload[end:], tuple(clean)
+        clean.append(PageItem(kind, printable(text), focused, printable(value), page_point(target),
+                              page_point(placement), font_height, text_width, printable(ink)))
+    return payload[end + backdrop_size:], tuple(clean), payload[end:end + backdrop_size]
 
 
 class FrameReader:

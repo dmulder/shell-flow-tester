@@ -20,12 +20,14 @@ class IoTests(unittest.TestCase):
             reader.feed(FRAME_LENGTH.pack(0))
 
     def test_page_text_cannot_write_terminal_escape_sequences(self):
-        framed = pack_screen(b"", [("text", "Sample\x1b[2J\r\nNext", False, "", None, None),
-                                   ("field", "Label\u202e", True, "before\x1b[Hafter", (500, 400), (50, 100))])
+        framed = pack_screen(b"", [("text", "Sample\x1b[2J\r\nNext", False, "", None, None, 0, 0, ""),
+                                   ("field", "Label\u202e", True, "before\x1b[Hafter",
+                                    (500, 400), (50, 100), 60, 90, "rgb(0, 0, 0)")])
         update = FrameReader().feed(framed)
         self.assertEqual(unpack_screen(update), (
             b"", (PageItem("text", "Sample [2J  Next", False, "", None, None),
-                  PageItem("field", "Label ", True, "before [Hafter", (500, 400), (50, 100))),
+                  PageItem("field", "Label ", True, "before [Hafter", (500, 400), (50, 100), 60, 90, "rgb(0, 0, 0)")),
+            b"",
         ))
 
     def test_split_mouse_sequence_keyboard_and_quit(self):
@@ -59,10 +61,12 @@ class IoTests(unittest.TestCase):
         self.assertEqual(keyboard.actions, [0xffc2])
         cases = build_cases(["kitty", "sixel"])
         self.assertEqual(len(cases), 16)
-        result = list(report(cases, [RATINGS[0xffc2]]))
+        result = list(report(cases, [RATINGS[0xffc2], RATINGS[0xffc3], RATINGS[0xffc2]]))
         self.assertIn("kitty native pixels", result[0])
-        self.assertIn("not tested", result[1])
-        self.assertIn("--renderer kitty", result[-1])
+        self.assertIn("not tested", result[3])
+        self.assertEqual(result[-3], "Commands for clear, interactive trials")
+        self.assertIn("Trial 1: shell-flow-tester --renderer kitty", result[-2])
+        self.assertIn("Trial 3: shell-flow-tester --renderer sixel", result[-1])
 
     def test_quadrants_use_four_samples_and_preserve_diagonals(self):
         black, white = (0, 0, 0), (255, 255, 255)

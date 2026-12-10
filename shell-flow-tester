@@ -18,7 +18,7 @@ import time
 import tty
 from urllib.parse import urlsplit
 
-from lab import RATINGS, TEXT_RENDERERS, TEXT_VIEWS, VIEWPORTS, build_cases, report, text_cases
+from lab import RATINGS, SPATIAL_VIEWS, TEXT_RENDERERS, TEXT_VIEWS, VIEWPORTS, build_cases, report, text_cases
 from terminal_io import (
     CSI, KITTY_DELETE, PAGE_DOWN, PAGE_UP, ST, Input, Layout, capabilities, draw_image, position,
 )
@@ -55,7 +55,7 @@ def raw_terminal():
 
 
 @contextmanager
-def browser_session(options, log, size, zoom, assist, min_font_size, form):
+def browser_session(options, log, size, zoom, assist, min_font_size, form, color):
     with tempfile.TemporaryDirectory(prefix="shell-flow-") as runtime:
         env = os.environ.copy()
         for name in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS"):
@@ -78,6 +78,8 @@ def browser_session(options, log, size, zoom, assist, min_font_size, form):
                 command.append("--fixture")
             if form:
                 command.append("--form-fixture")
+            if color and assist == "spatial":
+                command.append("--sample-colors")
             if options.url:
                 command.extend(("--url", options.url))
             worker = subprocess.Popen(command, stdin=server, stdout=subprocess.DEVNULL,
@@ -131,20 +133,20 @@ def chrome(layout, renderer, fixture, loading, zoom, label, assist, form):
 
 
 def run(fd, browser, renderer, cell, fixture, size, zoom, stopped, sixel_limit,
-        label=None, assist="off", form=False):
+        label=None, assist="off", form=False, color=False):
     reader = FrameReader()
-    keys = Input(lab_mode=label is not None, readout_scroll=assist in TEXT_VIEWS and assist != "spatial")
+    keys = Input(lab_mode=label is not None, readout_scroll=assist in TEXT_VIEWS and assist not in SPATIAL_VIEWS)
     pending_input = bytearray()
     output = memoryview(b"")
     latest = None
     lines = ()
+    backdrop = b""
     offset = 0
     text_targets = None
     header_rows = 2 + PANEL_ROWS if assist == "panel" else 2
     layout = None
     renderers = TEXT_RENDERERS if renderer in TEXT_RENDERERS else (renderer, *TEXT_RENDERERS)
     repaint = False
-    color = assist == "styled" and has_terminal_colors(fd)
     repaint_text = assist != "off"
     clear = True
     last_draw = 0.0
@@ -164,7 +166,7 @@ def run(fd, browser, renderer, cell, fixture, size, zoom, stopped, sixel_limit,
                 clear = False
                 repaint_text = assist != "off"
             if repaint_text and layout:
-                panel, text_targets, offset = page_panel(lines, layout, assist, offset, color)
+                panel, text_targets, offset = page_panel(lines, layout, assist, offset, color, backdrop)
                 block += panel
                 repaint_text = False
             if repaint and layout:
@@ -219,16 +221,17 @@ def run(fd, browser, renderer, cell, fixture, size, zoom, stopped, sixel_limit,
             if data:
                 packet = reader.feed(data)
                 if packet is not None:
-                    png, text = unpack_screen(packet)
+                    png, text, colors = unpack_screen(packet)
                     if latest is None:
                         clear = True
                     repaint |= bool(png) and png != latest
-                    repaint_text |= assist != "off" and text != lines
+                    repaint_text |= assist != "off" and (text != lines or colors != backdrop)
                     if offset and tuple(item.label for item in text if item.focused or item.kind == "site") != tuple(
                             item.label for item in lines if item.focused or item.kind == "site"):
                         offset = 0
                     latest = png
                     lines = text
+                    backdrop = colors
         if fd in writable and output:
             try:
                 output = output[os.write(fd, output):]
@@ -337,6 +340,7 @@ def main():
                 native.append("sixel")
             layout = Layout.for_terminal(fd, cell, size, sixel_limit if renderer == "sixel" else None)
             if not args.diagnose:
+                color = (args.lab or args.assist in ("styled", "spatial")) and has_terminal_colors(fd)
                 try:
                     os.write(fd, START + MOUSE_ON)
                     os.set_blocking(fd, False)
@@ -347,10 +351,11 @@ def main():
                             if interrupted:
                                 break
                             with browser_session(args, log, case.size, case.zoom, case.assist,
-                                                 case.min_font_size, form) as browser:
+                                                 case.min_font_size, form, color) as browser:
                                 rating = run(fd, browser, case.renderer, cell, True, case.size, case.zoom,
                                              lambda: interrupted, sixel_limit,
-                                             label=f"{index}/{len(cases)} {case.name}", assist=case.assist, form=form)
+                                             label=f"{index}/{len(cases)} {case.name}", assist=case.assist,
+                                             form=form, color=color)
                             if rating is None:
                                 break
                             ratings.append(rating)
@@ -360,9 +365,9 @@ def main():
                             os.set_blocking(fd, False)
                     else:
                         form = args.fixture and (args.assist != "off" or args.min_font_size > 0)
-                        with browser_session(args, log, size, zoom, args.assist, args.min_font_size, form) as browser:
+                        with browser_session(args, log, size, zoom, args.assist, args.min_font_size, form, color) as browser:
                             run(fd, browser, renderer, cell, args.fixture, size, zoom, lambda: interrupted,
-                                sixel_limit, assist=args.assist, form=form)
+                                sixel_limit, assist=args.assist, form=form, color=color)
                 finally:
                     os.set_blocking(fd, True)
                     try:

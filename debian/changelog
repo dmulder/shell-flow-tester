@@ -1,3 +1,11 @@
+shell-flow-tester (0.1.7-1) noble; urgency=medium
+
+  * Show sampled page colors and emphasize large text in the spatial view.
+  * Keep the plain spatial view and add a colored spatial trial with larger codes.
+  * Print a live-run command for every clear, interactive trial.
+
+ -- Shell Flow Tester contributors <noreply@users.noreply.github.com>  Thu, 10 Dec 2026 00:00:00 +0000
+
 shell-flow-tester (0.1.6-1) noble; urgency=medium
 
   * Follow browser masking and visibility instead of masking by field purpose.

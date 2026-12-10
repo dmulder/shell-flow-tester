@@ -21,7 +21,7 @@ from Xlib.ext import xtest
 
 from lab import TEXT_VIEWS
 from page_text import PAGE_TEXT
-from wire import HEIGHT, INPUT, KEY, MAX_ZOOM, MIN_ZOOM, MOVE, PRESS, RELEASE, WIDTH, ZOOM, pack_screen
+from wire import BACKDROP_SIZE, HEIGHT, INPUT, KEY, MAX_ZOOM, MIN_ZOOM, MOVE, PRESS, RELEASE, WIDTH, ZOOM, pack_screen
 
 
 MICROSOFT_URL = "https://myaccount.microsoft.com/"
@@ -48,17 +48,20 @@ document.querySelector('input').oninput = e => {
 FORM_FIXTURE = """<!doctype html><meta charset="utf-8">
 <title>Local sign-in rehearsal</title>
 <style>
-  body { margin: 0; padding: 1em; font: 16px sans-serif; background: #fff; color: #202020; }
-  form { max-width: 30em; margin: 0 auto; }
+  body { margin: 0; padding: 1em; font: 16px sans-serif; background: #e6edf5; color: #202020; }
+  form { max-width: 30em; margin: 0 auto; background: #fff; padding: .5em 1em 1em; }
   h1 { font-size: 1.5em; }
   label, input, output { display: block; }
   input { box-sizing: border-box; width: 100%; }
   button { margin-top: .6em; padding: .35em .7em; background: #255d9c; color: white; border: 0; }
+  #match-code { font-size: 44px; font-weight: bold; text-align: center; }
+  #match-code[hidden] { display: none; }
   input, button { font: inherit; }
 </style>
 <form>
   <h1>Local sign-in rehearsal<span hidden>hidden-heading</span></h1>
   <p id="instructions"></p>
+  <output id="match-code" hidden>38</output>
   <label for="sample"></label>
   <input id="sample" autocomplete="off" maxlength="32">
   <button type="submit">Next</button>
@@ -76,6 +79,7 @@ const form = document.querySelector("form");
 const input = form.querySelector("input");
 const label = form.querySelector("label");
 const instruction = form.querySelector("#instructions");
+const matchCode = form.querySelector("#match-code");
 const feedback = form.querySelector("#feedback");
 const button = form.querySelector("button");
 const steps = [
@@ -88,6 +92,7 @@ function prompt() {
   const [name, type, sample, autocomplete] = steps[step];
   label.textContent = name;
   instruction.textContent = "Enter the sample shown here: " + sample;
+  matchCode.hidden = step !== 2;
   input.type = type;
   input.autocomplete = autocomplete;
   input.value = "";
@@ -115,6 +120,21 @@ prompt();
 </script>"""
 
 
+def sample_backdrop(image):
+    # The dominant color in each patch preserves surfaces without leaving a second copy of the text.
+    indexed = image.quantize(colors=48, method=Image.Quantize.FASTOCTREE)
+    palette = indexed.getpalette()
+    width, height = BACKDROP_SIZE
+    colors = bytearray()
+    for row in range(height):
+        top, bottom = row * image.height // height, (row + 1) * image.height // height
+        for col in range(width):
+            left, right = col * image.width // width, (col + 1) * image.width // width
+            _, index = max(indexed.crop((left, top, right, bottom)).getcolors())
+            colors.extend(palette[3 * index:3 * index + 3])
+    return bytes(colors)
+
+
 class Browser:
     def __init__(self, connection, options):
         self.connection = connection
@@ -123,6 +143,7 @@ class Browser:
         self.url = options.url
         self.form_fixture = options.form_fixture
         self.assist = options.assist
+        self.sample_colors = options.sample_colors
         self.min_font_size = options.min_font_size
         self.width, self.height = options.width, options.height
         self.zoom = options.zoom
@@ -131,6 +152,7 @@ class Browser:
         self.pending = memoryview(b"")
         self.previous = None
         self.png = b""
+        self.backdrop = b""
         self.lines = ()
         self.sent_lines = None
         self.text_pending = False
@@ -298,9 +320,9 @@ class Browser:
         if self.pending:
             return GLib.SOURCE_CONTINUE
         try:
-            changed = self.assist not in TEXT_VIEWS and self.capture_image()
+            changed = (self.assist not in TEXT_VIEWS or self.sample_colors) and self.capture_image()
             if changed or self.lines != self.sent_lines:
-                self.send_frame(pack_screen(self.png, self.lines))
+                self.send_frame(pack_screen(self.png, self.lines, self.backdrop))
                 self.sent_lines = self.lines
         except (OSError, ValueError) as error:
             return self.stop(f"X11 capture failed: {error}")
@@ -313,6 +335,11 @@ class Browser:
         self.previous = capture.data
         # Xvfb uses BGRX for its little-endian 24-bit screen.
         image = Image.frombytes("RGB", (self.width, self.height), capture.data, "raw", "BGRX")
+        if self.sample_colors:
+            backdrop = sample_backdrop(image)
+            changed = backdrop != self.backdrop
+            self.backdrop = backdrop
+            return changed
         encoded = io.BytesIO()
         image.save(encoded, format="PNG", compress_level=1)
         self.png = encoded.getvalue()
@@ -351,6 +378,7 @@ if __name__ == "__main__":
     parser.add_argument("--url")
     parser.add_argument("--form-fixture", action="store_true")
     parser.add_argument("--assist", default="off")
+    parser.add_argument("--sample-colors", action="store_true")
     parser.add_argument("--min-font-size", type=int, default=0)
     parser.add_argument("--width", type=int, default=WIDTH)
     parser.add_argument("--height", type=int, default=HEIGHT)

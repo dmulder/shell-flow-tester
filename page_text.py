@@ -5,10 +5,10 @@ PAGE_TEXT = r"""
   if (!document.body) return "[]";
   const items = [];
   const clean = text => (text || "").replace(/\s+/g, " ").trim();
-  const add = (role, text, focused = false, value = "", target = null, placement = null) => {
+  const add = (role, text, focused = false, value = "", target = null, placement = null, appearance = [0, 0, ""]) => {
     text = clean(text).slice(0, 400);
     if (text && !items.some(item => item[0] === role && item[1] === text && role !== "field") && items.length < 240)
-      items.push([role, text, focused, value, target, placement]);
+      items.push([role, text, focused, value, target, placement, ...appearance]);
   };
   const control = 'input:not([type=hidden]), button, a[href], select, textarea, [role=button], [role=link]';
   const inputButton = 'input:is([type=submit], [type=button], [type=reset])';
@@ -87,6 +87,11 @@ PAGE_TEXT = r"""
     Math.floor(Math.max(0, rect.left) * 1000 / innerWidth),
     Math.floor(Math.max(0, rect.top) * 1000 / innerHeight)
   ] : null;
+  const appearance = (element, rect) => {
+    const style = getComputedStyle(element);
+    return [Math.min(1000, Math.round((parseFloat(style.fontSize) || 0) * 1000 / innerHeight)),
+            Math.min(1000, Math.round(rect.width * 1000 / innerWidth)), style.color];
+  };
 
   const clickTarget = element => {
     const rect = element.getBoundingClientRect();
@@ -98,6 +103,8 @@ PAGE_TEXT = r"""
   };
   const addControl = element => {
     const focused = element === active;
+    const rect = element.getBoundingClientRect();
+    const geometry = [clickTarget(element), placement(rect), appearance(element, rect)];
     if (element.matches("input, textarea") && !element.matches(inputButton)) {
       const role = fieldRole(element);
       const showsText = element.localName === "textarea" ||
@@ -106,10 +113,10 @@ PAGE_TEXT = r"""
       if (showsText) {
         value = role === "field" ? element.value.slice(0, 180) : "*".repeat(Math.min(element.value.length, 24));
       }
-      add(role, name(element) || "Input", focused, value, clickTarget(element), placement(element.getBoundingClientRect()));
+      add(role, name(element) || "Input", focused, value, ...geometry);
     } else {
       const role = element.matches('a[href], [role=link]') ? "link" : "button";
-      add(role, name(element) || describe(element), focused, "", clickTarget(element), placement(element.getBoundingClientRect()));
+      add(role, name(element) || describe(element), focused, "", ...geometry);
     }
   };
   if (focused) addControl(active);
@@ -117,7 +124,10 @@ PAGE_TEXT = r"""
   for (const element of document.querySelectorAll('[role=alert], [role=status], output, h1, h2, [role=heading]')) {
     if (rendered(element)) {
       const role = element.matches('h1, h2, [role=heading]') ? "heading" : "status";
-      add(role, renderedText(element), false, "", null, placement(element.getBoundingClientRect()));
+      const text = renderedText(element);
+      range.selectNodeContents(element);
+      const rect = range.getBoundingClientRect();
+      add(role, text, false, "", null, placement(rect), appearance(element, rect));
     }
     if (items.length >= 7) break;
   }
@@ -138,7 +148,7 @@ PAGE_TEXT = r"""
     const text = clean(node.data);
     if (hasSize(rect) && !items.some(item => item[1] === text)) {
       for (let start = 0; start < text.length && items.length < 240; start += 400)
-        add("text", text.slice(start, start + 400), false, "", null, placement(rect));
+        add("text", text.slice(start, start + 400), false, "", null, placement(rect), appearance(element, rect));
     }
   }
   return JSON.stringify(items);

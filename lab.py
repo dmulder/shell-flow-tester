@@ -7,7 +7,11 @@ from wire import HEIGHT, WIDTH
 
 VIEWPORTS = {"standard": (WIDTH, HEIGHT), "compact": (560, 420), "portrait": (480, 560), "tight": (420, 360)}
 TEXT_RENDERERS = ("quadrant", "ansi", "braille", "quadrant-contrast")
-TEXT_VIEWS = {"text": "text only", "dialog": "text dialog", "styled": "styled dialog", "spatial": "page layout"}
+SPATIAL_VIEWS = ("spatial-plain", "spatial")
+TEXT_VIEWS = {
+    "text": "text only", "dialog": "text dialog", "styled": "styled dialog",
+    "spatial-plain": "page layout", "spatial": "page layout with colors and emphasis",
+}
 RATINGS = {
     0xffc2: "clear + input works",   # F5
     0xffc3: "clear + input problem", # F6
@@ -78,7 +82,8 @@ def text_cases():
         Case("Text and input boxes", "quadrant", "compact", 125, assist="text"),
         Case("Web form as a terminal dialog", "quadrant", "compact", 125, assist="dialog"),
         Case("Page-colored dialog and aligned fields", "quadrant", "compact", 125, assist="styled"),
-        Case("Text at browser page positions", "quadrant", "compact", 125, assist="spatial"),
+        Case("Text at browser page positions", "quadrant", "compact", 125, assist="spatial-plain"),
+        Case("Page positions, colors, and large text", "quadrant", "compact", 125, assist="spatial"),
     ]
 
 
@@ -86,7 +91,9 @@ def report(cases, ratings):
     for index, case in enumerate(cases, 1):
         score = ratings[index - 1] if index <= len(ratings) else "not tested"
         yield f"{index}. {case.name} [{case.description()}]: {score}"
-    winner = next((case for case, score in zip(cases, ratings)
-                   if score == RATINGS[0xffc2]), None)
-    if winner:
-        yield f"First clear, interactive profile: {winner.command()}"
+    working = [(index, case.command()) for index, (case, score) in enumerate(zip(cases, ratings), 1)
+               if score == RATINGS[0xffc2]]
+    if working:
+        yield "Commands for clear, interactive trials"
+        for index, command in working:
+            yield f"Trial {index}: {command}"

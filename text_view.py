@@ -1,16 +1,25 @@
 """Terminal layouts for the browser's text, controls, and rendered dimensions."""
 
 import curses
+from functools import lru_cache
+from itertools import groupby
 import re
 import textwrap
 
-from lab import TEXT_VIEWS
+from PIL import Image, ImageDraw, ImageFont
+
+from lab import SPATIAL_VIEWS, TEXT_VIEWS
 from terminal_io import CSI, TextTargets, position
+from wire import BACKDROP_SIZE
 
 
 PANEL_ROWS = 8
 FIELDS = {"field": "_______________", "password": " password hidden "}
 CONTROLS = (*FIELDS, "button", "link")
+COLOR_LEVELS = (0, 95, 135, 175, 215, 255)
+COLOR_CUBE = tuple((r, g, b) for r in COLOR_LEVELS for g in COLOR_LEVELS for b in COLOR_LEVELS)
+XTERM_COLORS = COLOR_CUBE + tuple((g, g, g) for g in range(8, 239, 10))
+RGB = re.compile(r"rgb\(\s*(\d{1,3}),\s*(\d{1,3}),\s*(\d{1,3})\s*\)")
 
 
 def clip(text, width):
@@ -107,14 +116,91 @@ def focused_line(parts, line, item):
         parts.append(line)
 
 
-def spatial_panel(items, layout):
+@lru_cache(maxsize=4096)
+def xterm_index(rgb):
+    r, g, b = (min(range(6), key=lambda i: abs(COLOR_LEVELS[i] - channel)) for channel in rgb)
+    cube_index = 36 * r + 6 * g + b
+    gray_index = 216 + max(0, min(23, round((sum(rgb) / 3 - 8) / 10)))
+
+    def difference(index):
+        return sum((a - b) ** 2 for a, b in zip(rgb, XTERM_COLORS[index]))
+
+    return 16 + min((cube_index, gray_index), key=difference)
+
+
+def relative_luminance(rgb):
+    channels = [value / 255 for value in rgb]
+    linear = [value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4 for value in channels]
+    return sum(weight * value for weight, value in zip((0.2126, 0.7152, 0.0722), linear))
+
+
+LUMINANCE = tuple(relative_luminance(rgb) for rgb in XTERM_COLORS)
+
+
+def spatial_ink(item, background):
+    match = RGB.fullmatch(item.ink)
+    candidate = xterm_index(tuple(int(channel) for channel in match.groups())) if match else 16
+    light, dark = sorted((LUMINANCE[candidate - 16], LUMINANCE[background - 16]))
+    if (light + 0.05) / (dark + 0.05) < 4.5:
+        candidate = 231 if LUMINANCE[background - 16] < 0.18 else 16
+    return f"\x1b[38;5;{candidate};48;5;{background}m".encode()
+
+
+def backdrop_rows(backdrop, layout):
+    width, height = BACKDROP_SIZE
+    colors = [xterm_index(tuple(backdrop[i:i + 3])) for i in range(0, len(backdrop), 3)]
+    return [[colors[(y * height // layout.rows) * width + x * width // layout.cols]
+             for x in range(layout.cols)] for y in range(layout.rows)]
+
+
+@lru_cache(maxsize=64)
+def large_text(text, height, cell_aspect):
+    font = ImageFont.load_default(size=24)
+    left, top, right, bottom = font.getbbox(text)
+    bitmap = Image.new("L", (right - left, bottom - top))
+    ImageDraw.Draw(bitmap).text((-left, -top), text, fill=255, font=font)
+    width = max(1, round(bitmap.width * height / (bitmap.height * cell_aspect)))
+    pixels = bitmap.resize((width, height * 2), Image.Resampling.LANCZOS).load()
+    blocks = " ▀▄█"
+    return tuple("".join(blocks[(pixels[x, row * 2] >= 100) + 2 * (pixels[x, row * 2 + 1] >= 100)]
+                         for x in range(width)) for row in range(height))
+
+
+def add_positioned_text(parts, points, placements, background, layout, row, col, lines, width, item, bold):
+    end = col + width
+    if any(candidate not in placements or any(col < right and end > left for left, right in placements[candidate])
+           for candidate in range(row, row + len(lines))):
+        return False
+    for index, line in enumerate(lines, row):
+        placements[index].append((col, end))
+        parts.append(position(index, col))
+        if background:
+            color = background[index - layout.top][col - layout.left + width // 2]
+            parts.append(spatial_ink(item, color))
+        if bold:
+            parts.append(CSI + b"1m")
+        focused_line(parts, line, item)
+        if background or bold:
+            parts.append(CSI + b"0m")
+        target_at(points, item, layout, index, col, end - 1)
+    return True
+
+
+def spatial_panel(items, layout, backdrop=b"", emphasize=False):
     last_row = layout.top + layout.rows
     last_col = layout.left + layout.cols
     placements = {row: [] for row in range(layout.top, last_row)}
     points = {}
     parts = []
+    background = backdrop_rows(backdrop, layout) if backdrop else []
     for row in placements:
         parts.extend((position(row, 0), CSI + b"2K"))
+        if background:
+            parts.append(position(row, layout.left))
+            for color, cells in groupby(background[row - layout.top]):
+                parts.append(f"\x1b[48;5;{color}m".encode())
+                parts.append(b" " * sum(1 for _ in cells))
+            parts.append(CSI + b"0m")
     site = next((page_line(item) for item in items if item.kind == "site"), "")
     if site:
         parts.extend((position(1, 0), CSI + b"2K", clip(site, layout.screen_cols - 1)))
@@ -122,26 +208,36 @@ def spatial_panel(items, layout):
         if item.placement is None:
             continue
         x, y = item.placement
+        if emphasize and item.target is not None:
+            y = item.target[1]
         col = layout.left + x * layout.cols // 1000
         row = layout.top + y * layout.rows // 1000
+        font_rows = item.font_height * layout.rows / 1000
+        bold = emphasize and font_rows >= 2
+        if (emphasize and font_rows >= 2.5 and item.kind in ("heading", "status", "text")
+                and re.fullmatch(r"[A-Z0-9 -]{1,10}", item.label) and any(char.isdigit() for char in item.label)):
+            aspect = max(0.1, round((layout.pixel_width / layout.cols) / (layout.pixel_height / layout.rows), 2))
+            glyphs = large_text(item.label, min(5, round(font_rows)), aspect)
+            width = len(glyphs[0])
+            if width <= layout.cols:
+                measured = item.text_width * layout.cols // 1000
+                start = max(layout.left, min(last_col - width, col + (measured - width) // 2))
+                if add_positioned_text(parts, points, placements, background, layout, row, start,
+                                       tuple(line.encode() for line in glyphs), width, item, bold=False):
+                    continue
         line = clip(page_line(item), last_col - col)
         if not line:
             continue
-        end = col + len(line)
         for candidate in range(row, min(row + 3, last_row)):
-            if any(col < right and end > left for left, right in placements[candidate]):
-                continue
-            placements[candidate].append((col, end))
-            parts.append(position(candidate, col))
-            focused_line(parts, line, item)
-            target_at(points, item, layout, candidate, col, end - 1)
-            break
+            if add_positioned_text(parts, points, placements, background, layout, candidate, col,
+                                   (line,), len(line), item, bold):
+                break
     return b"".join(parts), TextTargets(points), 0
 
 
-def page_panel(items, layout, assist, offset, color=False):
-    if assist == "spatial":
-        return spatial_panel(items, layout)
+def page_panel(items, layout, assist, offset, color=False, backdrop=b""):
+    if assist in SPATIAL_VIEWS:
+        return spatial_panel(items, layout, backdrop, emphasize=assist == "spatial")
     rows = layout.screen_rows - 3 if assist in TEXT_VIEWS else PANEL_ROWS
     width = layout.screen_cols - 1
     framed = assist in ("dialog", "styled")
