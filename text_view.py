@@ -9,7 +9,7 @@ from terminal_io import CSI, TextTargets, position
 
 
 PANEL_ROWS = 8
-FIELDS = {"field": "_______________", "password": " password hidden ", "code": " code hidden "}
+FIELDS = {"field": "_______________", "password": " password hidden "}
 CONTROLS = (*FIELDS, "button", "link")
 
 

@@ -168,6 +168,9 @@ class SshTest(unittest.TestCase):
             wait_for(b"> Sample account  [demo-useX]")
             os.write(master, b"\x7fr")
             wait_for(b"> Sample account  [demo-user]")
+            os.write(master, b"\t")
+            wait_for(b"- Sample account  [demo-user]")
+            os.write(master, b"\x1b[Z")
             os.write(master, b"\r")
             wait_for(b"> Sample password  [ password hidden ]")
             os.write(master, b"fixture-wrong")
@@ -175,10 +178,10 @@ class SshTest(unittest.TestCase):
             os.write(master, b"\r")
             wait_for(b"That sample did not match. Try again.")
             os.write(master, b"\x01sample-pass\r")
-            wait_for(b"> Number match  [ code hidden ]")
+            wait_for(b"> Number match  [_______________]")
             wait_for(b"Enter the sample shown here: 38")
             os.write(master, b"38")
-            wait_for(b"> Number match  [**]")
+            wait_for(b"> Number match  [38]")
             os.write(master, b"\r")
             wait_for(b"Rehearsal complete")
 
@@ -207,6 +210,9 @@ class SshTest(unittest.TestCase):
                 wait_for(b"> Sample account  [_______________]")
             os.write(master, b"\x1b[15~" if lab else b"\x11")
             wait_for(EPILOGUE)
+            for hidden in (b"hidden-heading", b"hidden-form-token", b"hidden-panel", b"hidden-panel-value",
+                           b"invisible-panel", b"invisible-value", b"display-none-text", b"clipped-text"):
+                self.assertNotIn(hidden, transcript)
             if lab:
                 wait_for(b"Text and input boxes [text only, compact, 125%]: clear + input works")
                 wait_for(b"Web form as a terminal dialog [text dialog, compact, 125%]: clear + input works")
@@ -216,8 +222,7 @@ class SshTest(unittest.TestCase):
                 for sequence in (b"\x1b_G", b"\x1bP", b"\x1b[38;2;"):
                     self.assertNotIn(sequence, transcript)
                 self.assertNotIn(b"fixture-wrong", transcript)
-                self.assertNotIn(b"Number match  [38]", transcript)
-                print("SSH text mode verified: visible account edits, masked password and code, and number match")
+                print("SSH text mode verified: visible account edits and code, masked password, and number match")
             self.assertEqual(process.wait(timeout=5), 0)
         finally:
             if process.poll() is None:

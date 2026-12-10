@@ -57,12 +57,19 @@ FORM_FIXTURE = """<!doctype html><meta charset="utf-8">
   input, button { font: inherit; }
 </style>
 <form>
-  <h1>Local sign-in rehearsal</h1>
+  <h1>Local sign-in rehearsal<span hidden>hidden-heading</span></h1>
   <p id="instructions"></p>
   <label for="sample"></label>
   <input id="sample" autocomplete="off" maxlength="32">
   <button type="submit">Next</button>
   <output id="feedback" aria-live="polite"></output>
+  <input type="hidden" value="hidden-form-token">
+  <div hidden><input disabled aria-label="hidden-panel" value="hidden-panel-value"></div>
+  <div style="position:absolute; opacity:0; pointer-events:none">
+    <input disabled aria-label="invisible-panel" value="invisible-value">
+  </div>
+  <div style="display:none">display-none-text</div>
+  <div style="position:absolute; clip:rect(0,0,0,0)">clipped-text</div>
 </form>
 <script>
 const form = document.querySelector("form");
