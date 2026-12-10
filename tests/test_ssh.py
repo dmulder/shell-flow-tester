@@ -121,6 +121,9 @@ class SshTest(unittest.TestCase):
                 result = subprocess.run([*missing_pty, CLI, "--fixture"], capture_output=True, timeout=8)
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(b"allocate one with 'ssh -t", result.stderr)
+                result = subprocess.run([*missing_pty, CLI, "--url", "http://example.com/"], capture_output=True, timeout=8)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(b"use an absolute HTTPS URL", result.stderr)
                 self.exercise(ssh)
                 self.exercise_unsupported_sixel(ssh)
                 self.exercise_lab(ssh)
@@ -148,51 +151,73 @@ class SshTest(unittest.TestCase):
                 transcript.extend(data)
             del buffer[:buffer.index(expected) + len(expected)]
 
-        def complete_rehearsal():
+        def complete_rehearsal(click=False):
             wait_for(b"> Sample account  [_______________]")
             wait_for(b"Enter the sample shown here: demo-user")
             os.write(master, b"\t")
             wait_for(b"Focus: Next (button)")
-            os.write(master, b"\x1b[Zdemo-user")
-            wait_for(b"Sample input: demo-user")
+            if click:
+                rows = re.findall(rb"\x1b\[(\d+);1H\x1b\[2K\| - Sample account  \[_______________\]", transcript)
+                self.assertTrue(rows, "No clickable account row in the dialog")
+                row = rows[-1]
+                os.write(master, b"\x1b[<0;10;" + row + b"M\x1b[<0;10;" + row + b"m")
+                wait_for(b"Focus: Sample account (input field)")
+                os.write(master, b"demo-useX")
+            else:
+                os.write(master, b"\x1b[Zdemo-useX")
+            wait_for(b"> Sample account  [demo-useX]")
+            os.write(master, b"\x7fr")
+            wait_for(b"> Sample account  [demo-user]")
             os.write(master, b"\r")
             wait_for(b"> Sample password  [ password hidden ]")
-            os.write(master, b"fixture-wrong\r")
+            os.write(master, b"fixture-wrong")
+            wait_for(b"> Sample password  [*************]")
+            os.write(master, b"\r")
             wait_for(b"That sample did not match. Try again.")
             os.write(master, b"\x01sample-pass\r")
-            wait_for(b"> Number match  [_______________]")
+            wait_for(b"> Number match  [ code hidden ]")
             wait_for(b"Enter the sample shown here: 38")
-            os.write(master, b"38\r")
+            os.write(master, b"38")
+            wait_for(b"> Number match  [**]")
+            os.write(master, b"\r")
             wait_for(b"Rehearsal complete")
 
         try:
             if lab:
-                wait_for(b"1/5 Quadrants baseline")
+                wait_for(b"1/7 Quadrants baseline")
                 wait_for(b"\x1b[38;2;")
                 os.write(master, b"\x1b[18~")
-                wait_for(b"2/5 Larger browser fonts")
+                wait_for(b"2/7 Larger browser fonts")
                 wait_for(b"\x1b[38;2;")
                 os.write(master, b"\x1b[18~")
-                wait_for(b"3/5 Browser image with terminal text")
+                wait_for(b"3/7 Browser image with terminal text")
                 wait_for(b"> Sample account  [_______________]")
                 os.write(master, b"\x1b[18~")
-                wait_for(b"4/5 Text and input boxes")
+                wait_for(b"4/7 Text and input boxes")
             complete_rehearsal()
             if lab:
                 os.write(master, b"\x1b[15~")
-                wait_for(b"5/5 Web form as a terminal dialog")
-                complete_rehearsal()
+                wait_for(b"5/7 Web form as a terminal dialog")
+                complete_rehearsal(click=True)
+                os.write(master, b"\x1b[15~")
+                wait_for(b"6/7 Page-colored dialog and aligned fields")
+                wait_for(b"> Sample account")
+                os.write(master, b"\x1b[17~")
+                wait_for(b"7/7 Text at browser page positions")
+                wait_for(b"> Sample account  [_______________]")
             os.write(master, b"\x1b[15~" if lab else b"\x11")
             wait_for(EPILOGUE)
             if lab:
                 wait_for(b"Text and input boxes [text only, compact, 125%]: clear + input works")
                 wait_for(b"Web form as a terminal dialog [text dialog, compact, 125%]: clear + input works")
+                wait_for(b"Text at browser page positions [page layout, compact, 125%]: clear + input works")
                 wait_for(b"--assist text")
             else:
-                for sequence in (b"\x1b_G", b"\x1bP", b"\x1b[38;2;", b"\x1b[?1003h"):
+                for sequence in (b"\x1b_G", b"\x1bP", b"\x1b[38;2;"):
                     self.assertNotIn(sequence, transcript)
                 self.assertNotIn(b"fixture-wrong", transcript)
-                print("SSH text mode verified: focus, masked password, validation, and number match")
+                self.assertNotIn(b"Number match  [38]", transcript)
+                print("SSH text mode verified: visible account edits, masked password and code, and number match")
             self.assertEqual(process.wait(timeout=5), 0)
         finally:
             if process.poll() is None:

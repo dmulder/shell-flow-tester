@@ -14,12 +14,15 @@ import subprocess
 import sys
 import tempfile
 import termios
-import textwrap
 import time
 import tty
+from urllib.parse import urlsplit
 
 from lab import RATINGS, TEXT_RENDERERS, TEXT_VIEWS, VIEWPORTS, build_cases, report, text_cases
-from terminal_io import CSI, KITTY_DELETE, ST, Input, Layout, capabilities, draw_image, position
+from terminal_io import (
+    CSI, KITTY_DELETE, PAGE_DOWN, PAGE_UP, ST, Input, Layout, capabilities, draw_image, position,
+)
+from text_view import PANEL_ROWS, has_terminal_colors, page_panel
 from wire import FrameReader, INPUT, MAX_ZOOM, MIN_ZOOM, ZOOM, unpack_screen
 
 
@@ -27,7 +30,6 @@ HERE = Path(__file__).resolve().parent
 START = CSI + b"?1049h" + CSI + b"?25l"
 MOUSE_ON = CSI + b"?1003h" + CSI + b"?1006h"
 STOP = b"\x18" + ST + CSI + b"?1006l" + CSI + b"?1003l" + CSI + b"0m" + CSI + b"?25h" + CSI + b"?1049l"
-PANEL_ROWS = 8
 
 
 @contextmanager
@@ -76,6 +78,8 @@ def browser_session(options, log, size, zoom, assist, min_font_size, form):
                 command.append("--fixture")
             if form:
                 command.append("--form-fixture")
+            if options.url:
+                command.extend(("--url", options.url))
             worker = subprocess.Popen(command, stdin=server, stdout=subprocess.DEVNULL,
                                       stderr=log if log is not None else subprocess.DEVNULL,
                                       env=env, start_new_session=True)
@@ -104,7 +108,7 @@ def browser_session(options, log, size, zoom, assist, min_font_size, form):
 def chrome(layout, renderer, fixture, loading, zoom, label, assist, form):
     if layout is None:
         return CSI + b"2J" + CSI + b"HResize the terminal or press Ctrl+Q."
-    title = label or ("Local browser check" if fixture else "Microsoft work or school sign-in")
+    title = label or ("Local browser check" if fixture else "Browser sign-in")
     mode = TEXT_VIEWS.get(assist, renderer)
     first_line = (f"{title}  [{mode}]  "
                   f"{layout.frame_width}x{layout.frame_height}  Zoom {zoom}%").encode()[:layout.screen_cols]
@@ -114,9 +118,11 @@ def chrome(layout, renderer, fixture, loading, zoom, label, assist, form):
     steps = b""
     if label:
         status = b"F5 clear+input | F6 input issue | F7 blurry | F8 blank | Ctrl+Q stop"
-        instruction = (b"Use Tab/Shift+Tab for focus and Enter to submit. Rate when done."
+        instruction = (b"Click or Tab to focus. Enter to submit. PgUp/PgDn: read more."
                        if form else b"Read the small text, click Change color, and type Test")
         steps = position(1, 0) + instruction[:layout.screen_cols]
+    elif assist in TEXT_VIEWS:
+        steps = position(1, 0) + b"Click or Tab to focus | PgUp/PgDn: read more"[:layout.screen_cols]
     if loading:
         # Leave the rating controls available even on a broken renderer.
         steps = position(1, 0) + b"Starting browser..."
@@ -124,63 +130,21 @@ def chrome(layout, renderer, fixture, loading, zoom, label, assist, form):
             position(layout.screen_rows - 1, 0) + status[:layout.screen_cols])
 
 
-def page_line(item):
-    kind, label, focused = item
-    prefix = "> " if focused else "- "
-    if kind == "password":
-        return f"{prefix}{label}  [ password hidden ]"
-    if kind == "field":
-        return f"{prefix}{label}  [_______________]"
-    if kind in ("button", "link"):
-        return f"{prefix}[ {label} ]"
-    return f"Focus: {label}" if kind == "focus" else label
-
-
-def dialog_lines(items, width, rows):
-    border = b"+" + b"-" * (width - 2) + b"+"
-    heading = next((label for kind, label, _ in items if kind == "heading"), "Browser form")
-    content = [heading, ""]
-    content.extend(page_line(item) for item in items if item[0] in ("field", "password", "button", "link"))
-    content.append("")
-    content.extend(page_line(item) for item in items if item[0] in ("status", "focus", "text"))
-    if not items:
-        content.append("Waiting for visible page text...")
-    lines = [line for paragraph in content for line in (textwrap.wrap(paragraph, width=width - 4) or [""])]
-    body = [b"| " + line.encode()[:width - 4].decode(errors="ignore").encode() for line in lines[:rows - 2]]
-    return [border, *body, border]
-
-
-def page_panel(items, layout, assist):
-    rows = layout.screen_rows - 3 if assist in TEXT_VIEWS else PANEL_ROWS
-    width = min(layout.screen_cols - 1, 76)
-    if assist == "dialog":
-        content = dialog_lines(items, width, rows)
-    else:
-        content = [page_line(item).encode() for item in items] or [b"Waiting for visible page text..."]
-    parts = []
-    for index in range(rows):
-        line = content[index] if index < len(content) else b""
-        # Leave the last column free to avoid wrapping. Truncate without splitting UTF-8.
-        clipped = line if assist == "dialog" else line[:layout.screen_cols - 1].decode(errors="ignore").encode()
-        row = 2 + index
-        parts.extend((position(row, 0), CSI + b"2K", clipped))
-        if assist == "dialog" and line.startswith(b"|"):
-            parts.extend((position(row, width - 1), b"|"))
-    return b"".join(parts)
-
-
 def run(fd, browser, renderer, cell, fixture, size, zoom, stopped, sixel_limit,
         label=None, assist="off", form=False):
     reader = FrameReader()
-    keys = Input(lab_mode=label is not None)
+    keys = Input(lab_mode=label is not None, readout_scroll=assist in TEXT_VIEWS and assist != "spatial")
     pending_input = bytearray()
     output = memoryview(b"")
     latest = None
     lines = ()
+    offset = 0
+    text_targets = None
     header_rows = 2 + PANEL_ROWS if assist == "panel" else 2
     layout = None
     renderers = TEXT_RENDERERS if renderer in TEXT_RENDERERS else (renderer, *TEXT_RENDERERS)
     repaint = False
+    color = assist == "styled" and has_terminal_colors(fd)
     repaint_text = assist != "off"
     clear = True
     last_draw = 0.0
@@ -200,7 +164,8 @@ def run(fd, browser, renderer, cell, fixture, size, zoom, stopped, sixel_limit,
                 clear = False
                 repaint_text = assist != "off"
             if repaint_text and layout:
-                block += page_panel(lines, layout, assist)
+                panel, text_targets, offset = page_panel(lines, layout, assist, offset, color)
+                block += panel
                 repaint_text = False
             if repaint and layout:
                 block += draw_image(latest, layout, renderer)
@@ -219,10 +184,15 @@ def run(fd, browser, renderer, cell, fixture, size, zoom, stopped, sixel_limit,
                 break
         else:
             data = None
-        pending_input.extend(keys.feed(data or b"", None if assist in TEXT_VIEWS else layout, time.monotonic()))
+        pending_input.extend(keys.feed(data or b"", text_targets if assist in TEXT_VIEWS else layout, time.monotonic()))
         if keys.done:
             break
         for action in keys.actions:
+            if action in (PAGE_UP, PAGE_DOWN):
+                step = max(1, layout.screen_rows - 6) if layout else 1
+                offset = max(0, offset + (step if action == PAGE_DOWN else -step))
+                repaint_text = True
+                continue
             if label:
                 return RATINGS[action]
             if action == 0xffbf:
@@ -254,6 +224,9 @@ def run(fd, browser, renderer, cell, fixture, size, zoom, stopped, sixel_limit,
                         clear = True
                     repaint |= bool(png) and png != latest
                     repaint_text |= assist != "off" and text != lines
+                    if offset and tuple(item.label for item in text if item.focused or item.kind == "site") != tuple(
+                            item.label for item in lines if item.focused or item.kind == "site"):
+                        offset = 0
                     latest = png
                     lines = text
         if fd in writable and output:
@@ -278,6 +251,17 @@ def zoom_percent(value):
     return number
 
 
+def https_url(value):
+    try:
+        parsed = urlsplit(value)
+        if (parsed.scheme == "https" and parsed.hostname and parsed.username is None and
+                all(char.isprintable() and not char.isspace() for char in value)):
+            return value
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("use an absolute HTTPS URL without embedded credentials")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--renderer", choices=("auto", "kitty", "sixel", *TEXT_RENDERERS), default="auto",
@@ -291,6 +275,8 @@ def main():
                         help="show readable page text alongside or instead of browser pixels")
     parser.add_argument("--min-font-size", type=int, metavar="PX", default=0,
                         help="set WebKit's minimum page font size")
+    parser.add_argument("--url", type=https_url, metavar="HTTPS_URL",
+                        help="start at this sign-in URL (default: Microsoft My Account)")
     parser.add_argument("--suite", choices=("graphics", "text"), default="graphics",
                         help="choose the lab trials (default: graphics)")
     experiment = parser.add_mutually_exclusive_group()
@@ -304,6 +290,8 @@ def main():
         parser.error("--min-font-size must be between 0 and 48")
     if args.suite != "graphics" and not args.lab:
         parser.error("--suite requires --lab")
+    if args.url and (args.lab or args.fixture or args.diagnose):
+        parser.error("--url opens a live page. Omit --lab, --fixture and --diagnose.")
     if args.assist in TEXT_VIEWS and args.renderer != "auto":
         parser.error("the selected view uses terminal text, so omit --renderer")
     if args.renderer == "sixel" and not args.diagnose and not shutil.which("img2sixel"):
@@ -350,7 +338,7 @@ def main():
             layout = Layout.for_terminal(fd, cell, size, sixel_limit if renderer == "sixel" else None)
             if not args.diagnose:
                 try:
-                    os.write(fd, START + (b"" if args.assist in TEXT_VIEWS else MOUSE_ON))
+                    os.write(fd, START + MOUSE_ON)
                     os.set_blocking(fd, False)
                     if args.lab:
                         form = args.suite == "text"

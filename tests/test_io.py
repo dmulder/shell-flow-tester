@@ -7,7 +7,7 @@ from PIL import Image
 from lab import RATINGS, build_cases, report
 
 from terminal_io import Input, Layout, draw_image, kitty_image, quadrant_cell
-from wire import FRAME_LENGTH, INPUT, KEY, PRESS, RELEASE, FrameReader, pack_screen, unpack_screen
+from wire import FRAME_LENGTH, INPUT, KEY, PRESS, RELEASE, FrameReader, PageItem, pack_screen, unpack_screen
 
 
 class IoTests(unittest.TestCase):
@@ -20,9 +20,13 @@ class IoTests(unittest.TestCase):
             reader.feed(FRAME_LENGTH.pack(0))
 
     def test_page_text_cannot_write_terminal_escape_sequences(self):
-        framed = pack_screen(b"", [("text", "Sample\x1b[2J\r\nNext", False), ("field", "Label\u202e", True)])
+        framed = pack_screen(b"", [("text", "Sample\x1b[2J\r\nNext", False, "", None, None),
+                                   ("field", "Label\u202e", True, "before\x1b[Hafter", (500, 400), (50, 100))])
         update = FrameReader().feed(framed)
-        self.assertEqual(unpack_screen(update), (b"", (("text", "Sample [2J  Next", False), ("field", "Label ", True))))
+        self.assertEqual(unpack_screen(update), (
+            b"", (PageItem("text", "Sample [2J  Next", False, "", None, None),
+                  PageItem("field", "Label ", True, "before [Hafter", (500, 400), (50, 100))),
+        ))
 
     def test_split_mouse_sequence_keyboard_and_quit(self):
         mouse = Input()

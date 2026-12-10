@@ -8,7 +8,7 @@ With Podman and Make installed, run:
 
 ```sh
 make
-sudo apt install ./dist/shell-flow-tester_0.1.4-1_all.deb
+sudo apt install ./dist/shell-flow-tester_0.1.5-1_all.deb
 ```
 
 Install the package on the machine that will run the browser. On an SSH connection, only the remote host needs the package. The SSH client needs a terminal that can display the selected graphics protocol.
@@ -53,17 +53,27 @@ xterm -hold -ti vt340 -geometry 120x44 -fa 'DejaVu Sans Mono' -fs 12 \
 ssh -t user@host shell-flow-tester --lab --suite text
 ```
 
-The five trials use the same local form with sample account, password, and number-match steps. They compare the quadrant baseline, a larger minimum font in WebKit, an image with a terminal text panel, a flat text view with input boxes, and a dialog-style view. Follow each prompt until you see **Rehearsal complete** and use the same **F5** through **F8** ratings. Use **Tab**, **Shift+Tab**, and **Enter** to move focus and submit. A `>` marks the focused control in the text views. The sample account and number show a typing echo in the local rehearsal.
+The seven trials use the same local form with sample account, password, and number-match steps. They compare the quadrant baseline, a larger minimum font in WebKit, an image with a terminal text panel, a flat text view, a plain dialog, a dialog with aligned fields and page colors, and a text view positioned using WebKit's page dimensions. Follow each prompt until you see **Rehearsal complete** and use **F5** through **F8** to rate it.
+
+Click an input box or use **Tab** and **Shift+Tab** to move focus. A `>` and reverse video mark the focused control. Press **Enter** to submit. The box shows the browser's current field value, follows the page's password visibility, and masks recognized one-time code fields. **Page Up** and **Page Down** read more of the page in the plain and styled views, and scroll WebKit in the spatial view.
 
 Once the rehearsal works, try the same presentation on Microsoft sign-in:
 
 ```sh
 ssh -t user@host shell-flow-tester --assist text
 ssh -t user@host shell-flow-tester --assist dialog
+ssh -t user@host shell-flow-tester --assist styled
+ssh -t user@host shell-flow-tester --assist spatial
 ssh -t user@host shell-flow-tester --assist panel
 ```
 
-Both text-only views use ordinary terminal text and keyboard input without native graphics support. The dialog groups headings, fields, controls, and messages from the same page readout used in the plain text view. WebKit still runs the page and its scripts. The readout uses WebKit's live layout to find visible text, labels, and focus on the top-level page. It never reads input values, so live boxes show focus and labels only. Content drawn as images or inside separate frames may require the pixel view.
+The text views use ordinary terminal text, keyboard input, and terminal mouse reports. The styled view approximates the page colors on 256-color terminals and also works in monochrome. The spatial view keeps the viewport's aspect ratio and places text and controls in the corresponding terminal cells, with limited room for overlapping content. WebKit runs the page and its scripts. The readout includes rendered text beyond the current viewport. Content drawn as images or inside separate frames may still require the pixel view.
+
+For another OIDC flow, start at the application's sign-in URL. WebKit follows HTTPS redirects in the same session, and the `Site` line updates when sign-in moves to a federated provider.
+
+```sh
+ssh -t user@host 'shell-flow-tester --assist dialog --url "https://portal.example.com/sign-in"'
+```
 
 ## A short command for regular use
 

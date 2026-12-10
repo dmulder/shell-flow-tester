@@ -53,7 +53,7 @@ FORM_FIXTURE = """<!doctype html><meta charset="utf-8">
   h1 { font-size: 1.5em; }
   label, input, output { display: block; }
   input { box-sizing: border-box; width: 100%; }
-  button { margin-top: .6em; }
+  button { margin-top: .6em; padding: .35em .7em; background: #255d9c; color: white; border: 0; }
   input, button { font: inherit; }
 </style>
 <form>
@@ -63,7 +63,6 @@ FORM_FIXTURE = """<!doctype html><meta charset="utf-8">
   <input id="sample" autocomplete="off" maxlength="32">
   <button type="submit">Next</button>
   <output id="feedback" aria-live="polite"></output>
-  <output id="echo" aria-live="polite"></output>
 </form>
 <script>
 const form = document.querySelector("form");
@@ -71,27 +70,25 @@ const input = form.querySelector("input");
 const label = form.querySelector("label");
 const instruction = form.querySelector("#instructions");
 const feedback = form.querySelector("#feedback");
-const echo = form.querySelector("#echo");
 const button = form.querySelector("button");
 const steps = [
-  ["Sample account", "text", "demo-user"],
-  ["Sample password", "password", "sample-pass"],
-  ["Number match", "text", "38"]
+  ["Sample account", "text", "demo-user", "off"],
+  ["Sample password", "password", "sample-pass", "current-password"],
+  ["Number match", "text", "38", "one-time-code"]
 ];
 let step = 0;
 function prompt() {
-  const [name, type, sample] = steps[step];
+  const [name, type, sample, autocomplete] = steps[step];
   label.textContent = name;
   instruction.textContent = "Enter the sample shown here: " + sample;
   input.type = type;
+  input.autocomplete = autocomplete;
   input.value = "";
-  echo.textContent = "";
   button.textContent = step === steps.length - 1 ? "Finish" : "Next";
   input.focus();
 }
 form.addEventListener("input", () => {
   feedback.textContent = "";
-  echo.textContent = input.type === "text" && input.value ? "Sample input: " + input.value : "";
 });
 form.addEventListener("submit", event => {
   event.preventDefault();
@@ -116,6 +113,7 @@ class Browser:
         self.connection = connection
         self.connection.setblocking(False)
         self.fixture = options.fixture
+        self.url = options.url
         self.form_fixture = options.form_fixture
         self.assist = options.assist
         self.min_font_size = options.min_font_size
@@ -171,7 +169,7 @@ class Browser:
         if self.fixture:
             self.webview.load_html(FORM_FIXTURE if self.form_fixture else FIXTURE, None)
         else:
-            self.webview.load_uri(MICROSOFT_URL)
+            self.webview.load_uri(self.url or MICROSOFT_URL)
         GLib.timeout_add(100, self.capture)
         if self.assist != "off":
             GLib.timeout_add(200, self.read_page_text)
@@ -201,7 +199,7 @@ class Browser:
         self.fallback_page = True
         summary = html.escape(f"{error.domain}, code {error.code}")
         view.load_html(f"""<!doctype html><body style="background:#fee4d5;color:#381408;font:24px sans-serif;padding:32px">
-            <h1>Microsoft sign-in could not load</h1><p>WebKit reported {summary}.</p></body>""", None)
+            <h1>Sign-in page could not load</h1><p>WebKit reported {summary}.</p></body>""", None)
         return True
 
     @staticmethod
@@ -343,6 +341,7 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     parser = argparse.ArgumentParser()
     parser.add_argument("--fixture", action="store_true")
+    parser.add_argument("--url")
     parser.add_argument("--form-fixture", action="store_true")
     parser.add_argument("--assist", default="off")
     parser.add_argument("--min-font-size", type=int, default=0)

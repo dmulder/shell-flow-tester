@@ -1,16 +1,39 @@
 """Private wire format between the terminal app and its browser child."""
 
+from dataclasses import dataclass
 import json
 import struct
 
 WIDTH, HEIGHT = 800, 480
 FRAME_LENGTH = struct.Struct("!I")
-TEXT_LENGTH = struct.Struct("!H")
+TEXT_LENGTH = struct.Struct("!I")
 INPUT = struct.Struct("!BBHI")
 MAX_FRAME = 2 * 1024 * 1024
 MOVE, PRESS, RELEASE, KEY, ZOOM = range(1, 6)
 SHIFT, CTRL, ALT = 1, 4, 8
 MIN_ZOOM, MAX_ZOOM = 50, 250
+
+
+@dataclass(frozen=True)
+class PageItem:
+    kind: str
+    label: str
+    focused: bool
+    value: str
+    target: tuple[int, int] | None
+    placement: tuple[int, int] | None
+
+
+def printable(text):
+    return "".join(char if char.isprintable() else " " for char in text)
+
+
+def page_point(value):
+    if value is None:
+        return None
+    if not isinstance(value, list) or len(value) != 2 or any(type(n) is not int or not 0 <= n < 1000 for n in value):
+        raise ValueError("Invalid browser page coordinates")
+    return tuple(value)
 
 
 def pack_screen(png, lines):
@@ -29,11 +52,11 @@ def unpack_screen(payload):
     if not isinstance(items, list):
         raise ValueError("Invalid browser page text")
     clean = []
-    for kind, text, focused in items:
-        if not isinstance(text, str) or not isinstance(focused, bool):
+    for kind, text, focused, value, target, placement in items:
+        if not isinstance(kind, str) or not isinstance(text, str) or not isinstance(focused, bool) or not isinstance(value, str):
             raise ValueError("Invalid browser page item")
         # Page content must never insert terminal control sequences, newlines, or bidi overrides.
-        clean.append((kind, "".join(char if char.isprintable() else " " for char in text), focused))
+        clean.append(PageItem(kind, printable(text), focused, printable(value), page_point(target), page_point(placement)))
     return payload[end:], tuple(clean)
 
 

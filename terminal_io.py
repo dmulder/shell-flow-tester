@@ -37,6 +37,7 @@ TILDE_KEYS = {1: 0xff50, 2: 0xff63, 3: 0xffff, 4: 0xff57,
               12: 0xffbf, 13: 0xffc0, 14: 0xffc1,
               15: 0xffc2, 17: 0xffc3, 18: 0xffc4, 19: 0xffc5}
 SIMPLE_KEYS = {8: 0xff08, 9: 0xff09, 10: 0xff0d, 13: 0xff0d, 127: 0xff08}
+PAGE_UP, PAGE_DOWN = 0xff55, 0xff56
 
 
 def capabilities(fd, requested):
@@ -122,14 +123,25 @@ class Layout:
         return (max(0, min(self.frame_width - 1, px)), max(0, min(self.frame_height - 1, py)))
 
 
+@dataclass(frozen=True)
+class TextTargets:
+    points: dict
+
+    def point(self, col, row, clamp=False):
+        return next((point for left, right, point in self.points.get(row, ()) if left <= col <= right), None)
+
+
 class Input:
-    def __init__(self, lab_mode=False):
+    def __init__(self, lab_mode=False, readout_scroll=False):
         self.buffer = bytearray()
         self.buttons = set()
+        self.mouse_point = None
         self.pending_since = None
         self.done = False
         self.actions = []
         self.hotkeys = set(RATINGS if lab_mode else FUNCTION_KEYS.values())
+        if readout_scroll:
+            self.hotkeys.update((PAGE_UP, PAGE_DOWN))
 
     def feed(self, data, layout, now):
         self.buffer.extend(data)
@@ -199,8 +211,11 @@ class Input:
         button = (code & 3) + 1
         active = self.buttons
         point = layout.point(col, row, clamp=bool(active) and (released or bool(code & 32)))
+        if point is None and released and button in active:
+            point = self.mouse_point
         if point is None or code & 128:
             return b""
+        self.mouse_point = point
         if code & 64:
             wheel = button + 3
             return INPUT.pack(PRESS, wheel, *point) + INPUT.pack(RELEASE, wheel, *point)

@@ -7,7 +7,7 @@ from wire import HEIGHT, WIDTH
 
 VIEWPORTS = {"standard": (WIDTH, HEIGHT), "compact": (560, 420), "portrait": (480, 560), "tight": (420, 360)}
 TEXT_RENDERERS = ("quadrant", "ansi", "braille", "quadrant-contrast")
-TEXT_VIEWS = {"text": "text only", "dialog": "text dialog"}
+TEXT_VIEWS = {"text": "text only", "dialog": "text dialog", "styled": "styled dialog", "spatial": "page layout"}
 RATINGS = {
     0xffc2: "clear + input works",   # F5
     0xffc3: "clear + input problem", # F6
@@ -77,6 +77,8 @@ def text_cases():
         Case("Browser image with terminal text", "quadrant", "compact", 125, assist="panel"),
         Case("Text and input boxes", "quadrant", "compact", 125, assist="text"),
         Case("Web form as a terminal dialog", "quadrant", "compact", 125, assist="dialog"),
+        Case("Page-colored dialog and aligned fields", "quadrant", "compact", 125, assist="styled"),
+        Case("Text at browser page positions", "quadrant", "compact", 125, assist="spatial"),
     ]
 
 
