@@ -16,6 +16,8 @@ import time
 
 from PIL import Image, ImageFilter
 
+from lab import RATINGS
+
 from wire import ALT, CTRL, HEIGHT, INPUT, KEY, MOVE, PRESS, RELEASE, SHIFT, WIDTH
 
 
@@ -31,7 +33,8 @@ FUNCTION_KEYS = {ord("Q"): 0xffbf, ord("R"): 0xffc0, ord("S"): 0xffc1}
 CURSOR_KEYS = dict(zip(b"ABCDHF", (0xff52, 0xff54, 0xff53, 0xff51, 0xff50, 0xff57)))
 TILDE_KEYS = {1: 0xff50, 2: 0xff63, 3: 0xffff, 4: 0xff57,
               5: 0xff55, 6: 0xff56, 7: 0xff50, 8: 0xff57,
-              12: 0xffbf, 13: 0xffc0, 14: 0xffc1}
+              12: 0xffbf, 13: 0xffc0, 14: 0xffc1,
+              15: 0xffc2, 17: 0xffc3, 18: 0xffc4, 19: 0xffc5}
 SIMPLE_KEYS = {8: 0xff08, 9: 0xff09, 10: 0xff0d, 13: 0xff0d, 127: 0xff08}
 
 
@@ -107,12 +110,13 @@ class Layout:
 
 
 class Input:
-    def __init__(self):
+    def __init__(self, lab_mode=False):
         self.buffer = bytearray()
         self.buttons = set()
         self.pending_since = None
         self.done = False
         self.actions = []
+        self.hotkeys = set(RATINGS if lab_mode else FUNCTION_KEYS.values())
 
     def feed(self, data, layout, now):
         self.buffer.extend(data)
@@ -132,7 +136,7 @@ class Input:
                     output.extend(self.mouse(mouse, layout))
             else:
                 key = key_event(token)
-                if key and key[1] == 0 and key[0] in FUNCTION_KEYS.values():
+                if key and key[1] == 0 and key[0] in self.hotkeys:
                     self.actions.append(key[0])
                 elif key:
                     output.extend(INPUT.pack(KEY, key[1], 0, key[0]))
@@ -308,6 +312,23 @@ def quadrant_image(image, layout):
     return b"".join(parts)
 
 
+def braille_image(image, layout):
+    pixels = image.convert("L").resize((layout.cols * 2, layout.rows * 4), Image.Resampling.LANCZOS)
+    pixels = pixels.filter(ImageFilter.UnsharpMask(radius=0.7, percent=150, threshold=4)).load()
+    parts = []
+    dots = ((0, 0, 1), (0, 1, 2), (0, 2, 4), (1, 0, 8),
+            (1, 1, 16), (1, 2, 32), (0, 3, 64), (1, 3, 128))
+    for row in range(layout.rows):
+        glyphs = []
+        for col in range(layout.cols):
+            x, y = col * 2, row * 4
+            mask = sum(bit for dx, dy, bit in dots if pixels[x + dx, y + dy] < 128)
+            glyphs.append(chr(0x2800 + mask) if mask else " ")
+        parts.extend((position(row + layout.top, layout.left), CSI + b"30;107m",
+                      "".join(glyphs).encode(), CSI + b"0m"))
+    return b"".join(parts)
+
+
 def draw_image(png, layout, renderer):
     if renderer == "kitty":
         return kitty_image(png, layout)
@@ -319,6 +340,8 @@ def draw_image(png, layout, renderer):
         return ansi_image(image, layout)
     if renderer == "quadrant":
         return quadrant_image(image, layout)
+    if renderer == "braille":
+        return braille_image(image, layout)
     # Encode direct SIXEL bytes. The terminal never needs a local image file.
     image = image.resize((layout.pixel_width, layout.pixel_height), Image.Resampling.LANCZOS)
     encoded = io.BytesIO()

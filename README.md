@@ -8,7 +8,7 @@ With Podman and Make installed, run:
 
 ```sh
 make
-sudo apt install ./dist/shell-flow-tester_0.1.1-1_all.deb
+sudo apt install ./dist/shell-flow-tester_0.1.2-1_all.deb
 ```
 
 Install the package on the machine that will run the browser. On an SSH connection, only the remote host needs the package. The SSH client needs a terminal that can display the selected graphics protocol.
@@ -27,6 +27,37 @@ The fixture is a local WebKit page with color bands, a text field, and a **Chang
 The regular command opens the [Microsoft My Account portal](https://myaccount.microsoft.com/) for work or school accounts. If Microsoft offers Authenticator, follow that prompt. Reaching the signed-in My Account page after approval is the success check. Press **Ctrl+Q** or **Ctrl+C** to close the browser and restore the terminal. The application uses an ephemeral browser profile and does not export an authentication result.
 
 Use `ssh -t` for remote commands so SSH allocates the PTY the app needs. SSH carries inline images and terminal input over that same PTY. No browser or X server is required on the SSH client, and X11 forwarding can stay disabled. Run as a regular user with a controlling terminal. This is an application a user runs from an existing shell, including after SSH login or after switching accounts with a PTY.
+
+## Guided terminal comparison
+
+Run the same command from each terminal you want to compare:
+
+```sh
+ssh -t user@host shell-flow-tester --lab
+```
+
+Each trial opens a fresh local fixture. Read the small sentence, click **Change color**, and enter **Test** in the field. The page displays **Clicked** and **Typing OK** when those inputs register. Use **F5** for clear and interactive, **F6** for clear with an input problem, **F7** for hard to read, or **F8** for blank. A rating advances the trial. **Ctrl+Q** stops and prints a report, including untested cases. The lab never contacts Microsoft.
+
+The lab tests native graphics when advertised, then compares half-block ANSI, quadrants, and monochrome Braille with different viewport sizes and zoom levels. To explicitly try a native renderer that your terminal does not advertise, use `--lab --renderer kitty` or `--lab --renderer sixel`. Initial capability replies are recorded separately from your ratings.
+
+For a larger XTerm comparison, use this command on the client:
+
+```sh
+xterm -ti vt340 -geometry 120x44 -fa 'DejaVu Sans Mono' -fs 12   -e ssh -x -t user@host shell-flow-tester --lab --renderer sixel
+```
+
+## A short command for regular use
+
+The renderer is chosen automatically by `ssh -t user@host shell-flow-tester`. To make it a plain `ssh browser-test`, add a separate alias to the client SSH configuration:
+
+```sshconfig
+Host browser-test
+    HostName localhost
+    RequestTTY yes
+    RemoteCommand shell-flow-tester
+```
+
+Change the host name as needed. You can copy a profile printed by the lab into `RemoteCommand` to pin settings that worked in that particular terminal.
 
 ## Terminal compatibility
 

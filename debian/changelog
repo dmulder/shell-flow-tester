@@ -1,3 +1,10 @@
+shell-flow-tester (0.1.2-1) noble; urgency=medium
+
+  * Add a guided SSH graphics lab with capability probes and manual ratings.
+  * Compare ANSI modes, native image protocols, and browser viewport sizes.
+
+ -- Shell Flow Tester contributors <noreply@users.noreply.github.com>  Thu, 10 Dec 2026 00:00:00 +0000
+
 shell-flow-tester (0.1.1-1) noble; urgency=medium
 
   * Add a compact browser viewport, live page zoom, and ANSI quadrants.

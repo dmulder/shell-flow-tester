@@ -17,12 +17,9 @@ import termios
 import time
 import tty
 
+from lab import RATINGS, TEXT_RENDERERS, VIEWPORTS, build_cases, report
 from terminal_io import CSI, KITTY_DELETE, ST, Input, Layout, capabilities, draw_image, position
-from wire import FrameReader, HEIGHT, INPUT, MAX_ZOOM, MIN_ZOOM, WIDTH, ZOOM
-
-
-VIEWPORTS = {"standard": (WIDTH, HEIGHT), "compact": (560, 420)}
-TEXT_RENDERERS = ("quadrant", "ansi")
+from wire import FrameReader, INPUT, MAX_ZOOM, MIN_ZOOM, ZOOM
 
 
 HERE = Path(__file__).resolve().parent
@@ -99,20 +96,27 @@ def browser_session(options, log, size, zoom):
                     worker.wait()
 
 
-def chrome(layout, renderer, fixture, loading, zoom):
+def chrome(layout, renderer, fixture, loading, zoom, label):
     if layout is None:
         return CSI + b"2J" + CSI + b"HResize the terminal or press Ctrl+Q."
-    title = "Local browser check" if fixture else "Microsoft work or school sign-in"
+    title = label or ("Local browser check" if fixture else "Microsoft work or school sign-in")
     first_line = (f"{title}  [{renderer}]  "
                   f"{layout.frame_width}x{layout.frame_height}  Zoom {zoom}%").encode()[:layout.screen_cols]
-    status = b"Starting browser..." if loading else b"Ctrl+Q: done | F2: renderer | F3/F4: zoom +/-"
-    return (CSI + b"2J" + position(0, 0) + first_line +
+    status = b"Ctrl+Q: done | F2: renderer | F3/F4: zoom +/-"
+    steps = b""
+    if label:
+        status = b"F5 clear+input | F6 input issue | F7 blurry | F8 blank | Ctrl+Q stop"
+        steps = position(1, 0) + b"Read the small text, click Change color, and type Test"[:layout.screen_cols]
+    if loading:
+        # Leave the rating controls available even on a broken renderer.
+        steps = position(1, 0) + b"Starting browser..."
+    return (CSI + b"2J" + position(0, 0) + first_line + steps +
             position(layout.screen_rows - 1, 0) + status[:layout.screen_cols])
 
 
-def run(fd, browser, renderer, cell, fixture, size, zoom, stopped):
+def run(fd, browser, renderer, cell, fixture, size, zoom, stopped, label=None):
     reader = FrameReader()
-    keys = Input()
+    keys = Input(lab_mode=label is not None)
     pending_input = bytearray()
     output = memoryview(b"")
     latest = None
@@ -132,7 +136,7 @@ def run(fd, browser, renderer, cell, fixture, size, zoom, stopped):
             if clear:
                 if "kitty" in renderers:
                     block += KITTY_DELETE
-                block += chrome(layout, renderer, fixture, latest is None, zoom)
+                block += chrome(layout, renderer, fixture, latest is None, zoom, label)
                 clear = False
             if repaint and layout:
                 block += draw_image(latest, layout, renderer)
@@ -155,6 +159,8 @@ def run(fd, browser, renderer, cell, fixture, size, zoom, stopped):
         if keys.done:
             break
         for action in keys.actions:
+            if label:
+                return RATINGS[action]
             if action == 0xffbf:
                 renderer = renderers[(renderers.index(renderer) + 1) % len(renderers)]
                 clear, repaint = True, latest is not None
@@ -213,14 +219,21 @@ def main():
     parser.add_argument("--zoom", type=zoom_percent, metavar="PERCENT",
                         help="browser page zoom (default: 125 for ANSI, 100 for image protocols)")
     parser.add_argument("--diagnose", action="store_true", help="show terminal capabilities without opening a browser")
-    parser.add_argument("--fixture", action="store_true", help="show a local interactive test page")
+    experiment = parser.add_mutually_exclusive_group()
+    experiment.add_argument("--lab", action="store_true", help="compare and rate browser display profiles")
+    experiment.add_argument("--fixture", action="store_true", help="show a local interactive test page")
     parser.add_argument("--debug", action="store_true", help="show browser startup and load errors")
     args = parser.parse_args()
     if os.geteuid() == 0:
         parser.error("run this experiment as a regular user with a controlling terminal")
     if args.renderer == "sixel" and not args.diagnose and not shutil.which("img2sixel"):
         parser.error("--renderer sixel requires img2sixel from libsixel-bin")
+    if args.lab and (args.diagnose or args.viewport or args.zoom or args.renderer in TEXT_RENDERERS):
+        parser.error("--lab selects the text renderers, viewport and zoom. Run --diagnose separately.")
+    if args.lab:
+        args.fixture = True
     interrupted = False
+    cases, ratings = [], []
 
     def stop(_signal, _frame):
         nonlocal interrupted
@@ -231,31 +244,59 @@ def main():
     log = tempfile.TemporaryFile() if args.debug else None
     try:
         with raw_terminal() as fd:
-            renderer, cell, kitty, sixel = capabilities(fd, "auto" if args.diagnose else args.renderer)
+            renderer, cell, kitty, sixel = capabilities(fd, "auto" if args.diagnose or args.lab else args.renderer)
             if interrupted:
                 return 0
             text_mode = renderer in TEXT_RENDERERS
             size = VIEWPORTS[args.viewport or ("compact" if text_mode else "standard")]
             zoom = args.zoom or (125 if text_mode else 100)
+            native = []
+            if kitty or args.renderer == "kitty":
+                native.append("kitty")
+            if (sixel or args.renderer == "sixel") and shutil.which("img2sixel"):
+                native.append("sixel")
+            layout = Layout.for_terminal(fd, cell, size)
             if not args.diagnose:
                 try:
                     os.write(fd, START)
                     os.set_blocking(fd, False)
-                    with browser_session(args, log, size, zoom) as browser:
-                        run(fd, browser, renderer, cell, args.fixture, size, zoom, lambda: interrupted)
+                    if args.lab:
+                        cases = build_cases(native)
+                        for index, case in enumerate(cases, 1):
+                            if interrupted:
+                                break
+                            with browser_session(args, log, case.size, case.zoom) as browser:
+                                rating = run(fd, browser, case.renderer, cell, True, case.size, case.zoom,
+                                             lambda: interrupted,
+                                             label=f"{index}/{len(cases)} {case.name}")
+                            if rating is None:
+                                break
+                            ratings.append(rating)
+                            # Cancel an unfinished graphics transmission before the next trial.
+                            os.set_blocking(fd, True)
+                            os.write(fd, b"\x18" + ST + (KITTY_DELETE if case.renderer == "kitty" else b""))
+                            os.set_blocking(fd, False)
+                    else:
+                        with browser_session(args, log, size, zoom) as browser:
+                            run(fd, browser, renderer, cell, args.fixture, size, zoom, lambda: interrupted)
                 finally:
                     os.set_blocking(fd, True)
                     try:
-                        reset = b"\x18" + ST + KITTY_DELETE if renderer == "kitty" else b""
+                        reset = b"\x18" + ST + KITTY_DELETE if "kitty" in native else b""
                         os.write(fd, reset + STOP)
                     except OSError:
                         if not interrupted:
                             raise
-        if args.diagnose:
+        if args.diagnose or args.lab:
             print(f"Selected renderer: {renderer}")
             print(f"Kitty graphics reply: {'yes' if kitty else 'no'}")
             print(f"SIXEL advertised: {'yes' if sixel else 'no'}")
             print(f"Browser defaults: {size[0]}x{size[1]} at {zoom}% zoom")
+            if layout:
+                print(f"Terminal: {layout.screen_cols} columns x {layout.screen_rows} rows")
+        if args.lab:
+            print("Lab results")
+            print("\n".join(report(cases, ratings)))
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"shell-flow-tester: {error}", file=sys.stderr)
         return 1

@@ -28,8 +28,10 @@ FIXTURE = """<!doctype html><body style="background:#fff; height:2000px">
 <div style="position:absolute; left:40px; top:255px; width:85%; height:105px;
  background:linear-gradient(to right, #ed3232 33%, #10bf62 33%, #10bf62 66%, #284ee8 66%)"></div>
 <input id="test" aria-label="Type Test" style="position:absolute; left:40px; top:40px">
+<output id="typing" style="position:absolute; left:220px; top:44px"></output>
+<small style="position:absolute; left:40px; top:225px">Small text check: Can you read this sentence?</small>
 <button style="position:absolute; left:40px; top:100px"
- onclick="document.body.style.background='#44aa66'">Change color</button>
+ onclick="document.body.style.background='#44aa66'; this.textContent='Clicked'">Change color</button>
 <script>
 window.onscroll = () => document.body.style.background = '#4466cc';
 document.querySelector('input').oninput = e => {

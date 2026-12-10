@@ -4,6 +4,8 @@ import unittest
 
 from PIL import Image
 
+from lab import RATINGS, build_cases, report
+
 from terminal_io import Input, Layout, draw_image, kitty_image, quadrant_cell
 from wire import FRAME_LENGTH, INPUT, KEY, PRESS, RELEASE, FrameReader
 
@@ -42,6 +44,17 @@ class IoTests(unittest.TestCase):
         self.assertEqual(base64.b64decode(b"".join(chunk.removesuffix(b"\x1b\\") for chunk in chunks)), png)
         self.assertTrue(all(len(chunk) <= 4098 for chunk in chunks))
 
+    def test_lab_intercepts_rating_keys_and_reports_partial_runs(self):
+        keyboard = Input(lab_mode=True)
+        self.assertFalse(keyboard.feed(b"\x1b[15~", None, 0.0))
+        self.assertEqual(keyboard.actions, [0xffc2])
+        cases = build_cases(["kitty", "sixel"])
+        self.assertEqual(len(cases), 10)
+        result = list(report(cases, [RATINGS[0xffc2]]))
+        self.assertIn("kitty native pixels", result[0])
+        self.assertIn("not tested", result[1])
+        self.assertIn("--renderer kitty", result[-1])
+
     def test_quadrants_use_four_samples_and_preserve_diagonals(self):
         black, white = (0, 0, 0), (255, 255, 255)
         self.assertEqual(quadrant_cell((black, white, white, black)), (9, black, white))
@@ -60,6 +73,7 @@ class IoTests(unittest.TestCase):
         ansi = draw_image(png.getvalue(), layout, "ansi")
         self.assertIn(b"\x1b[38;2;232;48;56m", ansi)
         self.assertIn("▀".encode(), ansi)
+        self.assertIn(b"\x1b[30;107m", draw_image(png.getvalue(), layout, "braille"))
 
 
 if __name__ == "__main__":
