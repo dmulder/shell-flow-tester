@@ -114,20 +114,20 @@ def chrome(layout, renderer, fixture, loading, zoom, label):
             position(layout.screen_rows - 1, 0) + status[:layout.screen_cols])
 
 
-def run(fd, browser, renderer, cell, fixture, size, zoom, stopped, label=None):
+def run(fd, browser, renderer, cell, fixture, size, zoom, stopped, sixel_limit, label=None):
     reader = FrameReader()
     keys = Input(lab_mode=label is not None)
     pending_input = bytearray()
     output = memoryview(b"")
     latest = None
-    layout = Layout.for_terminal(fd, cell, size)
+    layout = Layout.for_terminal(fd, cell, size, sixel_limit if renderer == "sixel" else None)
     renderers = TEXT_RENDERERS if renderer in TEXT_RENDERERS else (renderer, *TEXT_RENDERERS)
     repaint = False
     clear = True
     last_draw = 0.0
     while not stopped() and not keys.done:
         now = time.monotonic()
-        current_layout = Layout.for_terminal(fd, cell, size)
+        current_layout = Layout.for_terminal(fd, cell, size, sixel_limit if renderer == "sixel" else None)
         if current_layout != layout:
             layout, clear = current_layout, True
             repaint = latest is not None
@@ -244,9 +244,16 @@ def main():
     log = tempfile.TemporaryFile() if args.debug else None
     try:
         with raw_terminal() as fd:
-            renderer, cell, kitty, sixel = capabilities(fd, "auto" if args.diagnose or args.lab else args.renderer)
+            renderer, cell, kitty, sixel, sixel_limit = capabilities(fd, "auto" if args.diagnose or args.lab else args.renderer)
             if interrupted:
                 return 0
+            renderer_confirmed = {"kitty": kitty, "sixel": sixel}.get(args.renderer, True)
+            if not renderer_confirmed and not (args.lab or args.diagnose):
+                raise RuntimeError(
+                    f"The terminal did not confirm {args.renderer.upper()} graphics. "
+                    "Omit --renderer for automatic selection or use "
+                    f"--lab --renderer {args.renderer} to test it anyway."
+                )
             text_mode = renderer in TEXT_RENDERERS
             size = VIEWPORTS[args.viewport or ("compact" if text_mode else "standard")]
             zoom = args.zoom or (125 if text_mode else 100)
@@ -255,7 +262,7 @@ def main():
                 native.append("kitty")
             if (sixel or args.renderer == "sixel") and shutil.which("img2sixel"):
                 native.append("sixel")
-            layout = Layout.for_terminal(fd, cell, size)
+            layout = Layout.for_terminal(fd, cell, size, sixel_limit if renderer == "sixel" else None)
             if not args.diagnose:
                 try:
                     os.write(fd, START)
@@ -267,7 +274,7 @@ def main():
                                 break
                             with browser_session(args, log, case.size, case.zoom) as browser:
                                 rating = run(fd, browser, case.renderer, cell, True, case.size, case.zoom,
-                                             lambda: interrupted,
+                                             lambda: interrupted, sixel_limit,
                                              label=f"{index}/{len(cases)} {case.name}")
                             if rating is None:
                                 break
@@ -278,7 +285,7 @@ def main():
                             os.set_blocking(fd, False)
                     else:
                         with browser_session(args, log, size, zoom) as browser:
-                            run(fd, browser, renderer, cell, args.fixture, size, zoom, lambda: interrupted)
+                            run(fd, browser, renderer, cell, args.fixture, size, zoom, lambda: interrupted, sixel_limit)
                 finally:
                     os.set_blocking(fd, True)
                     try:
@@ -291,6 +298,8 @@ def main():
             print(f"Selected renderer: {renderer}")
             print(f"Kitty graphics reply: {'yes' if kitty else 'no'}")
             print(f"SIXEL advertised: {'yes' if sixel else 'no'}")
+            if sixel or "sixel" in native:
+                print(f"SIXEL raster limit in use: {sixel_limit[0]}x{sixel_limit[1]}")
             print(f"Browser defaults: {size[0]}x{size[1]} at {zoom}% zoom")
             if layout:
                 print(f"Terminal: {layout.screen_cols} columns x {layout.screen_rows} rows")

@@ -122,7 +122,30 @@ class SshTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(b"allocate one with 'ssh -t", result.stderr)
                 self.exercise(ssh)
+                self.exercise_unsupported_sixel(ssh)
                 self.exercise_lab(ssh)
+
+    def exercise_unsupported_sixel(self, ssh):
+        master, slave = pty.openpty()
+        process = subprocess.Popen([*ssh, CLI, "--fixture", "--renderer", "sixel"],
+                                   stdin=slave, stdout=slave, stderr=subprocess.PIPE,
+                                   env={**os.environ, "TERM": "xterm-256color"})
+        os.close(slave)
+        try:
+            # A terminal that ignores the graphics probes must stay out of fullscreen.
+            self.assertEqual(process.wait(timeout=8), 1)
+            readable, _, _ = select.select([master], [], [], 1)
+            self.assertTrue(readable)
+            output = os.read(master, 4096)
+            self.assertIn(b"\x1b[?2;4;0S", output)
+            self.assertIn(b"The terminal did not confirm SIXEL graphics", output)
+            self.assertNotIn(b"\x1b[?1049h", output)
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=5)
+            process.stderr.close()
+            os.close(master)
 
     def exercise_lab(self, ssh):
         master, slave = pty.openpty()
@@ -144,25 +167,30 @@ class SshTest(unittest.TestCase):
         try:
             wait_for(b"a=q,t=d,f=24;AAAA")
             os.write(master, b"\x1b[?65;1;6c\x1b[6;16;8t")
-            wait_for(b"1/8 Old ANSI baseline")
+            wait_for(b"1/12 Old ANSI baseline")
             wait_for("▀".encode())
             os.write(master, b"\x1b[18~")
-            wait_for(b"2/8 ANSI with larger page text")
+            wait_for(b"2/12 ANSI with larger page text")
             wait_for("▀".encode())
             os.write(master, b"\x1b[15~")
             remaining = [
-                b"3/8 Quadrants at old viewport",
-                b"4/8 Quadrants with smaller viewport",
-                b"5/8 Current ANSI fallback",
-                b"6/8 Quadrants with extra page zoom",
-                b"7/8 Narrow layout and extra vertical room",
-                b"8/8 Fine monochrome dots",
+                b"3/12 Quadrants at old viewport",
+                b"4/12 Quadrants with smaller viewport",
+                b"5/12 Current ANSI fallback",
+                b"6/12 Quadrants with extra page zoom",
+                b"7/12 Narrow layout and extra vertical room",
+                b"8/12 Fine monochrome dots",
+                b"9/12 Quadrants at tight viewport",
+                b"10/12 Tight viewport with extra page zoom",
+                b"11/12 Quadrants with stronger contrast",
+                b"12/12 Fine monochrome dots at tight viewport",
             ]
             for title in remaining:
                 wait_for(title)
-                wait_for(b"\x1b[30;107m" if title.startswith(b"8/8") else b"\x1b[38;2;")
+                wait_for(b"\x1b[30;107m" if b"monochrome dots" in title else b"\x1b[38;2;")
                 os.write(master, b"\x1b[17~")
             wait_for(EPILOGUE)
+            wait_for(b"Selected renderer: quadrant")
             wait_for(b"Kitty graphics reply: no")
             wait_for(b"SIXEL advertised: no")
             wait_for(b"Old ANSI baseline [ansi, standard, 100%]: hard to read")

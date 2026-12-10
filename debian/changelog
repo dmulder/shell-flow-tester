@@ -1,3 +1,11 @@
+shell-flow-tester (0.1.3-1) noble; urgency=medium
+
+  * Fit SIXEL frames and pointer coordinates to the terminal graphics limit.
+  * Explain unsupported native renderer requests before opening the browser.
+  * Compare tighter viewports, stronger quadrant contrast, and native zoom.
+
+ -- Shell Flow Tester contributors <noreply@users.noreply.github.com>  Thu, 10 Dec 2026 00:00:00 +0000
+
 shell-flow-tester (0.1.2-1) noble; urgency=medium
 
   * Add a guided SSH graphics lab with capability probes and manual ratings.

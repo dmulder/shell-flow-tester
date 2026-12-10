@@ -49,7 +49,7 @@ class IoTests(unittest.TestCase):
         self.assertFalse(keyboard.feed(b"\x1b[15~", None, 0.0))
         self.assertEqual(keyboard.actions, [0xffc2])
         cases = build_cases(["kitty", "sixel"])
-        self.assertEqual(len(cases), 10)
+        self.assertEqual(len(cases), 16)
         result = list(report(cases, [RATINGS[0xffc2]]))
         self.assertIn("kitty native pixels", result[0])
         self.assertIn("not tested", result[1])
@@ -64,6 +64,11 @@ class IoTests(unittest.TestCase):
         self.assertEqual((layout.frame_width, layout.frame_height), (560, 420))
         end = layout.point(layout.left + layout.cols, layout.top + layout.rows)
         self.assertTrue(550 < end[0] < 560 and 410 < end[1] < 420)
+
+    def test_sixel_layout_fits_the_raster_limit_in_large_windows(self):
+        layout = Layout.fit(150, 55, 10, 20, (800, 480), (1000, 1000))
+        self.assertEqual((layout.pixel_width, layout.pixel_height), (1000, 600))
+        self.assertEqual(layout.point(layout.left + 51, layout.top + 16), (404, 248))
 
     def test_sixel_and_ansi_generate_real_terminal_sequences(self):
         png = io.BytesIO()

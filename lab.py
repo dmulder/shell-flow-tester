@@ -5,8 +5,8 @@ from dataclasses import dataclass
 from wire import HEIGHT, WIDTH
 
 
-VIEWPORTS = {"standard": (WIDTH, HEIGHT), "compact": (560, 420), "portrait": (480, 560)}
-TEXT_RENDERERS = ("quadrant", "ansi", "braille")
+VIEWPORTS = {"standard": (WIDTH, HEIGHT), "compact": (560, 420), "portrait": (480, 560), "tight": (420, 360)}
+TEXT_RENDERERS = ("quadrant", "ansi", "braille", "quadrant-contrast")
 RATINGS = {
     0xffc2: "clear + input works",   # F5
     0xffc3: "clear + input problem", # F6
@@ -33,7 +33,8 @@ class Case:
 
 def build_cases(native):
     return [
-        Case(f"{mode} native pixels", mode, "standard", 100) for mode in native
+        Case(f"{mode} native pixels{label}", mode, "standard", zoom)
+        for mode in native for zoom, label in ((100, ""), (125, " with larger page text"))
     ] + [
         Case("Old ANSI baseline", "ansi", "standard", 100),
         Case("ANSI with larger page text", "ansi", "compact", 125),
@@ -43,6 +44,10 @@ def build_cases(native):
         Case("Quadrants with extra page zoom", "quadrant", "compact", 150),
         Case("Narrow layout and extra vertical room", "quadrant", "portrait", 125),
         Case("Fine monochrome dots", "braille", "compact", 125),
+        Case("Quadrants at tight viewport", "quadrant", "tight", 125),
+        Case("Tight viewport with extra page zoom", "quadrant", "tight", 150),
+        Case("Quadrants with stronger contrast", "quadrant-contrast", "compact", 125),
+        Case("Fine monochrome dots at tight viewport", "braille", "tight", 125),
     ]
 
 

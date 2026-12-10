@@ -14,7 +14,7 @@ import subprocess
 import termios
 import time
 
-from PIL import Image, ImageFilter
+from PIL import Image, ImageEnhance, ImageFilter
 
 from lab import RATINGS
 
@@ -28,6 +28,7 @@ KITTY_DELETE = ESC + b"_Ga=d,d=I,i=1,q=2" + ST
 MOUSE = re.compile(rb"\x1b\[<(\d{1,4});(\d{1,5});(\d{1,5})([Mm])")
 CSI_EVENT = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
 DEVICE_ATTRIBUTES = re.compile(rb"\x1b\[\?([\d;]+)c")
+SIXEL_GEOMETRY = re.compile(rb"\x1b\[\?2;0;(\d{1,5});(\d{1,5})S")
 CELL_SIZE = re.compile(rb"\x1b\[6;(\d{1,4});(\d{1,4})t")
 FUNCTION_KEYS = {ord("Q"): 0xffbf, ord("R"): 0xffc0, ord("S"): 0xffc1}
 CURSOR_KEYS = dict(zip(b"ABCDHF", (0xff52, 0xff54, 0xff53, 0xff51, 0xff50, 0xff57)))
@@ -40,9 +41,12 @@ SIMPLE_KEYS = {8: 0xff08, 9: 0xff09, 10: 0xff0d, 13: 0xff0d, 127: 0xff08}
 
 def capabilities(fd, requested):
     query = CSI + b"16t"
-    if requested == "auto":
-        # Kitty queries and DA replies are bytes carried by the SSH PTY.
-        query = ESC + b"_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA" + ST + CSI + b"c" + query
+    if requested in ("auto", "sixel"):
+        query += CSI + b"?2;4;0S"
+        query = CSI + b"c" + query
+    if requested in ("auto", "kitty"):
+        # The graphics acknowledgement travels back over the same SSH PTY.
+        query = ESC + b"_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA" + ST + query
     os.write(fd, query)
     deadline = time.monotonic() + 0.5
     response = b""
@@ -56,14 +60,21 @@ def capabilities(fd, requested):
         response += data
     kitty = bool(re.search(rb"\x1b_G[^;]*i=31[^;]*;OK\x1b\\", response))
     sixel = any(b"4" in match.split(b";") for match in DEVICE_ATTRIBUTES.findall(response))
+    geometry = SIXEL_GEOMETRY.search(response)
+    sixel = sixel or geometry is not None
+    limit = (1000, 1000)
+    if geometry:
+        reported = tuple(int(value) for value in geometry.groups())
+        if all(reported):
+            limit = reported
     if requested == "auto":
         requested = "kitty" if kitty else "sixel" if sixel and shutil.which("img2sixel") else "quadrant"
     cell = CELL_SIZE.search(response)
     if cell:
         height, width = (int(value) for value in cell.groups())
         if 1 <= width <= 256 and 1 <= height <= 256:
-            return requested, (width, height), kitty, sixel
-    return requested, (8, 16), kitty, sixel
+            return requested, (width, height), kitty, sixel, limit
+    return requested, (8, 16), kitty, sixel, limit
 
 
 @dataclass(frozen=True)
@@ -80,12 +91,14 @@ class Layout:
     frame_height: int = HEIGHT
 
     @classmethod
-    def fit(cls, cols, rows, cell_width, cell_height, size=(WIDTH, HEIGHT)):
+    def fit(cls, cols, rows, cell_width, cell_height, size=(WIDTH, HEIGHT), limit=None):
         if cols < 16 or rows < 9:
             return None
         available_rows = rows - 3
         width, height = size
         factor = min(cols * cell_width / width, available_rows * cell_height / height, 4)
+        if limit:
+            factor = min(factor, limit[0] / width, limit[1] / height)
         image_cols = max(1, min(cols, math.floor(factor * width / cell_width + 1e-6)))
         image_rows = max(1, min(available_rows, math.floor(factor * height / cell_height + 1e-6)))
         return cls((cols - image_cols) // 2, 2 + (available_rows - image_rows) // 2,
@@ -93,11 +106,11 @@ class Layout:
                    math.floor(image_rows * cell_height), cols, rows, width, height)
 
     @classmethod
-    def for_terminal(cls, fd, cell, size=(WIDTH, HEIGHT)):
+    def for_terminal(cls, fd, cell, size=(WIDTH, HEIGHT), limit=None):
         rows, cols, xpixels, ypixels = struct.unpack("HHHH", fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\0" * 8))
         if cols and rows and xpixels >= cols and ypixels >= rows:
             cell = xpixels / cols, ypixels / rows
-        return cls.fit(cols, rows, *cell, size)
+        return cls.fit(cols, rows, *cell, size, limit)
 
     def point(self, col, row, clamp=False):
         # SGR mouse coordinates start at 1. Use the center of each cell.
@@ -338,7 +351,9 @@ def draw_image(png, layout, renderer):
         image = source.convert("RGB")
     if renderer == "ansi":
         return ansi_image(image, layout)
-    if renderer == "quadrant":
+    if renderer == "quadrant-contrast":
+        image = ImageEnhance.Contrast(image).enhance(1.9)
+    if renderer in ("quadrant", "quadrant-contrast"):
         return quadrant_image(image, layout)
     if renderer == "braille":
         return braille_image(image, layout)

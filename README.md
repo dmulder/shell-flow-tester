@@ -8,7 +8,7 @@ With Podman and Make installed, run:
 
 ```sh
 make
-sudo apt install ./dist/shell-flow-tester_0.1.2-1_all.deb
+sudo apt install ./dist/shell-flow-tester_0.1.3-1_all.deb
 ```
 
 Install the package on the machine that will run the browser. On an SSH connection, only the remote host needs the package. The SSH client needs a terminal that can display the selected graphics protocol.
@@ -38,12 +38,13 @@ ssh -t user@host shell-flow-tester --lab
 
 Each trial opens a fresh local fixture. Read the small sentence, click **Change color**, and enter **Test** in the field. The page displays **Clicked** and **Typing OK** when those inputs register. Use **F5** for clear and interactive, **F6** for clear with an input problem, **F7** for hard to read, or **F8** for blank. A rating advances the trial. **Ctrl+Q** stops and prints a report, including untested cases. The lab never contacts Microsoft.
 
-The lab tests native graphics when advertised, then compares half-block ANSI, quadrants, and monochrome Braille with different viewport sizes and zoom levels. To explicitly try a native renderer that your terminal does not advertise, use `--lab --renderer kitty` or `--lab --renderer sixel`. Initial capability replies are recorded separately from your ratings.
+The lab runs 12 text-mode trials, including half-block ANSI, quadrants, higher-contrast quadrants, and monochrome Braille. It compares four viewport sizes down to 420×360 and zoom levels from 100% to 150%. Each detected native renderer adds two trials at 100% and 125% zoom. To explicitly try a native renderer that your terminal does not advertise, use `--lab --renderer kitty` or `--lab --renderer sixel`. Initial capability replies are recorded separately from your ratings. SIXEL uses the graphics size advertised by the client, with a 1000×1000 pixel limit when it sends no size.
 
 For a larger XTerm comparison, use this command on the client:
 
 ```sh
-xterm -ti vt340 -geometry 120x44 -fa 'DejaVu Sans Mono' -fs 12   -e ssh -x -t user@host shell-flow-tester --lab --renderer sixel
+xterm -ti vt340 -geometry 120x44 -fa 'DejaVu Sans Mono' -fs 12 \
+  -e ssh -x -t user@host shell-flow-tester --lab
 ```
 
 ## A short command for regular use
@@ -79,8 +80,8 @@ For sharp native pixels, use a terminal that implements Kitty graphics or SIXEL.
 xterm -ti vt340 -e ssh -x -t user@host shell-flow-tester --renderer sixel --fixture
 ```
 
-Use `--diagnose` inside the client session to see what it advertises. Multiplexers and web consoles may filter graphics replies or image control sequences. The terminal frontend supports SGR mouse reports, common editing and navigation keys, and the Xvfb keyboard map's available characters.
+Use `--diagnose` inside the client session to see what it advertises. An explicit native renderer in a regular run requires a positive reply before opening the browser. Use the lab to try a native renderer even if the client sends no reply. Multiplexers and web consoles may filter graphics replies or image control sequences. The terminal frontend supports SGR mouse reports, common editing and navigation keys, and the Xvfb keyboard map's available characters.
 
 ## Verification
 
-`make check` runs the input and graphics encoding checks, then starts a disposable SSH server in a Podman container. It installs the built package and verifies that a browser frame traverses a real SSH PTY with X11 forwarding disabled, clicks, typing, zoom, and scrolling change the returned image, and the terminal exits cleanly. It also checks the error message for an SSH command issued without a PTY.
+`make check` runs the input and graphics encoding checks, then starts a disposable SSH server in a Podman container. It installs the built package and verifies that a browser frame traverses a real SSH PTY with X11 forwarding disabled, clicks, typing, zoom, and scrolling change the returned image, and the terminal exits cleanly. It also checks the error messages for missing PTYs and unsupported native graphics, and runs all ANSI lab trials over SSH.
