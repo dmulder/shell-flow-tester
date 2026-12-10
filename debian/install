@@ -1,1 +1,1 @@
-shell-flow-tester browser.py terminal_io.py wire.py lab.py usr/lib/shell-flow-tester
+shell-flow-tester browser.py terminal_io.py wire.py lab.py page_text.py usr/lib/shell-flow-tester

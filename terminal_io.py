@@ -91,26 +91,26 @@ class Layout:
     frame_height: int = HEIGHT
 
     @classmethod
-    def fit(cls, cols, rows, cell_width, cell_height, size=(WIDTH, HEIGHT), limit=None):
-        if cols < 16 or rows < 9:
+    def fit(cls, cols, rows, cell_width, cell_height, size=(WIDTH, HEIGHT), limit=None, header_rows=2):
+        if cols < 16 or rows < header_rows + 7:
             return None
-        available_rows = rows - 3
+        available_rows = rows - header_rows - 1
         width, height = size
         factor = min(cols * cell_width / width, available_rows * cell_height / height, 4)
         if limit:
             factor = min(factor, limit[0] / width, limit[1] / height)
         image_cols = max(1, min(cols, math.floor(factor * width / cell_width + 1e-6)))
         image_rows = max(1, min(available_rows, math.floor(factor * height / cell_height + 1e-6)))
-        return cls((cols - image_cols) // 2, 2 + (available_rows - image_rows) // 2,
+        return cls((cols - image_cols) // 2, header_rows + (available_rows - image_rows) // 2,
                    image_cols, image_rows, math.floor(image_cols * cell_width),
                    math.floor(image_rows * cell_height), cols, rows, width, height)
 
     @classmethod
-    def for_terminal(cls, fd, cell, size=(WIDTH, HEIGHT), limit=None):
+    def for_terminal(cls, fd, cell, size=(WIDTH, HEIGHT), limit=None, header_rows=2):
         rows, cols, xpixels, ypixels = struct.unpack("HHHH", fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\0" * 8))
         if cols and rows and xpixels >= cols and ypixels >= rows:
             cell = xpixels / cols, ypixels / rows
-        return cls.fit(cols, rows, *cell, size, limit)
+        return cls.fit(cols, rows, *cell, size, limit, header_rows)
 
     def point(self, col, row, clamp=False):
         # SGR mouse coordinates start at 1. Use the center of each cell.

@@ -124,6 +124,82 @@ class SshTest(unittest.TestCase):
                 self.exercise(ssh)
                 self.exercise_unsupported_sixel(ssh)
                 self.exercise_lab(ssh)
+                self.exercise_text(ssh)
+                self.exercise_text(ssh, lab=True)
+
+    def exercise_text(self, ssh, lab=False):
+        args = ["--lab", "--suite", "text"] if lab else ["--fixture", "--assist", "text", "--debug"]
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 34, 100, 0, 0))
+        process = subprocess.Popen([*ssh, CLI, *args], stdin=slave, stdout=slave,
+                                   stderr=subprocess.PIPE, env={**os.environ, "TERM": "vt100"})
+        os.close(slave)
+        buffer = bytearray()
+        transcript = bytearray()
+
+        def wait_for(expected):
+            deadline = time.monotonic() + 10
+            while expected not in buffer:
+                remaining = max(0, deadline - time.monotonic())
+                if not select.select([master], [], [], remaining)[0]:
+                    self.fail(f"Did not see {expected!r}: {bytes(transcript[-2000:])!r}")
+                data = os.read(master, 65536)
+                buffer.extend(data)
+                transcript.extend(data)
+            del buffer[:buffer.index(expected) + len(expected)]
+
+        def complete_rehearsal():
+            wait_for(b"> Sample account  [_______________]")
+            wait_for(b"Enter the sample shown here: demo-user")
+            os.write(master, b"\t")
+            wait_for(b"Focus: Next (button)")
+            os.write(master, b"\x1b[Zdemo-user")
+            wait_for(b"Sample input: demo-user")
+            os.write(master, b"\r")
+            wait_for(b"> Sample password  [ password hidden ]")
+            os.write(master, b"fixture-wrong\r")
+            wait_for(b"That sample did not match. Try again.")
+            os.write(master, b"\x01sample-pass\r")
+            wait_for(b"> Number match  [_______________]")
+            wait_for(b"Enter the sample shown here: 38")
+            os.write(master, b"38\r")
+            wait_for(b"Rehearsal complete")
+
+        try:
+            if lab:
+                wait_for(b"1/5 Quadrants baseline")
+                wait_for(b"\x1b[38;2;")
+                os.write(master, b"\x1b[18~")
+                wait_for(b"2/5 Larger browser fonts")
+                wait_for(b"\x1b[38;2;")
+                os.write(master, b"\x1b[18~")
+                wait_for(b"3/5 Browser image with terminal text")
+                wait_for(b"> Sample account  [_______________]")
+                os.write(master, b"\x1b[18~")
+                wait_for(b"4/5 Text and input boxes")
+            complete_rehearsal()
+            if lab:
+                os.write(master, b"\x1b[15~")
+                wait_for(b"5/5 Web form as a terminal dialog")
+                complete_rehearsal()
+            os.write(master, b"\x1b[15~" if lab else b"\x11")
+            wait_for(EPILOGUE)
+            if lab:
+                wait_for(b"Text and input boxes [text only, compact, 125%]: clear + input works")
+                wait_for(b"Web form as a terminal dialog [text dialog, compact, 125%]: clear + input works")
+                wait_for(b"--assist text")
+            else:
+                for sequence in (b"\x1b_G", b"\x1bP", b"\x1b[38;2;", b"\x1b[?1003h"):
+                    self.assertNotIn(sequence, transcript)
+                self.assertNotIn(b"fixture-wrong", transcript)
+                print("SSH text mode verified: focus, masked password, validation, and number match")
+            self.assertEqual(process.wait(timeout=5), 0)
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=5)
+            process.stderr.close()
+            os.close(master)
 
     def exercise_unsupported_sixel(self, ssh):
         master, slave = pty.openpty()

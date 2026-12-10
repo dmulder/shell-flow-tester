@@ -7,6 +7,7 @@ from wire import HEIGHT, WIDTH
 
 VIEWPORTS = {"standard": (WIDTH, HEIGHT), "compact": (560, 420), "portrait": (480, 560), "tight": (420, 360)}
 TEXT_RENDERERS = ("quadrant", "ansi", "braille", "quadrant-contrast")
+TEXT_VIEWS = {"text": "text only", "dialog": "text dialog"}
 RATINGS = {
     0xffc2: "clear + input works",   # F5
     0xffc3: "clear + input problem", # F6
@@ -21,14 +22,32 @@ class Case:
     renderer: str
     viewport: str
     zoom: int
+    assist: str = "off"
+    min_font_size: int = 0
 
     @property
     def size(self):
         return VIEWPORTS[self.viewport]
 
     def command(self):
-        return (f"shell-flow-tester --renderer {self.renderer} "
-                f"--viewport {self.viewport} --zoom {self.zoom}")
+        command = "shell-flow-tester"
+        if self.assist not in TEXT_VIEWS:
+            command += " --renderer " + self.renderer
+        command += f" --viewport {self.viewport} --zoom {self.zoom}"
+        if self.assist != "off":
+            command += " --assist " + self.assist
+        if self.min_font_size:
+            command += f" --min-font-size {self.min_font_size}"
+        return command
+
+    def description(self):
+        details = TEXT_VIEWS.get(self.assist, self.renderer)
+        details += f", {self.viewport}, {self.zoom}%"
+        if self.assist == "panel":
+            details += ", text panel"
+        if self.min_font_size:
+            details += f", {self.min_font_size}px minimum font"
+        return details
 
 
 def build_cases(native):
@@ -51,10 +70,20 @@ def build_cases(native):
     ]
 
 
+def text_cases():
+    return [
+        Case("Quadrants baseline", "quadrant", "compact", 125),
+        Case("Larger browser fonts", "quadrant", "compact", 125, min_font_size=28),
+        Case("Browser image with terminal text", "quadrant", "compact", 125, assist="panel"),
+        Case("Text and input boxes", "quadrant", "compact", 125, assist="text"),
+        Case("Web form as a terminal dialog", "quadrant", "compact", 125, assist="dialog"),
+    ]
+
+
 def report(cases, ratings):
     for index, case in enumerate(cases, 1):
         score = ratings[index - 1] if index <= len(ratings) else "not tested"
-        yield (f"{index}. {case.name} [{case.renderer}, {case.viewport}, {case.zoom}%]: {score}")
+        yield f"{index}. {case.name} [{case.description()}]: {score}"
     winner = next((case for case, score in zip(cases, ratings)
                    if score == RATINGS[0xffc2]), None)
     if winner:

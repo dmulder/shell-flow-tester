@@ -1,6 +1,6 @@
 # Shell Flow Tester
 
-Shell Flow Tester streams an interactive WebKit browser into a local terminal or an SSH PTY. The browser runs on the machine executing the command. The terminal receives pixels and sends back mouse clicks, scroll events, and keystrokes.
+Shell Flow Tester streams an interactive WebKit browser into a local terminal or an SSH PTY. The browser runs on the machine executing the command. The terminal can show pixels, page text, or both and send input back to WebKit.
 
 ## Build and install on Ubuntu 24.04
 
@@ -8,7 +8,7 @@ With Podman and Make installed, run:
 
 ```sh
 make
-sudo apt install ./dist/shell-flow-tester_0.1.3-1_all.deb
+sudo apt install ./dist/shell-flow-tester_0.1.4-1_all.deb
 ```
 
 Install the package on the machine that will run the browser. On an SSH connection, only the remote host needs the package. The SSH client needs a terminal that can display the selected graphics protocol.
@@ -43,9 +43,27 @@ The lab runs 12 text-mode trials, including half-block ANSI, quadrants, higher-c
 For a larger XTerm comparison, use this command on the client:
 
 ```sh
-xterm -ti vt340 -geometry 120x44 -fa 'DejaVu Sans Mono' -fs 12 \
+xterm -hold -ti vt340 -geometry 120x44 -fa 'DejaVu Sans Mono' -fs 12 \
   -e ssh -x -t user@host shell-flow-tester --lab
 ```
+
+## Text and form comparison
+
+```sh
+ssh -t user@host shell-flow-tester --lab --suite text
+```
+
+The five trials use the same local form with sample account, password, and number-match steps. They compare the quadrant baseline, a larger minimum font in WebKit, an image with a terminal text panel, a flat text view with input boxes, and a dialog-style view. Follow each prompt until you see **Rehearsal complete** and use the same **F5** through **F8** ratings. Use **Tab**, **Shift+Tab**, and **Enter** to move focus and submit. A `>` marks the focused control in the text views. The sample account and number show a typing echo in the local rehearsal.
+
+Once the rehearsal works, try the same presentation on Microsoft sign-in:
+
+```sh
+ssh -t user@host shell-flow-tester --assist text
+ssh -t user@host shell-flow-tester --assist dialog
+ssh -t user@host shell-flow-tester --assist panel
+```
+
+Both text-only views use ordinary terminal text and keyboard input without native graphics support. The dialog groups headings, fields, controls, and messages from the same page readout used in the plain text view. WebKit still runs the page and its scripts. The readout uses WebKit's live layout to find visible text, labels, and focus on the top-level page. It never reads input values, so live boxes show focus and labels only. Content drawn as images or inside separate frames may require the pixel view.
 
 ## A short command for regular use
 
@@ -84,4 +102,4 @@ Use `--diagnose` inside the client session to see what it advertises. An explici
 
 ## Verification
 
-`make check` runs the input and graphics encoding checks, then starts a disposable SSH server in a Podman container. It installs the built package and verifies that a browser frame traverses a real SSH PTY with X11 forwarding disabled, clicks, typing, zoom, and scrolling change the returned image, and the terminal exits cleanly. It also checks the error messages for missing PTYs and unsupported native graphics, and runs all ANSI lab trials over SSH.
+`make check` runs the input and graphics encoding checks, then starts a disposable SSH server in a Podman container. It tests the packaged browser, the graphics and form labs, and the keyboard-only rehearsal with native graphics disabled. It also checks the error messages for missing PTYs and unsupported native graphics.

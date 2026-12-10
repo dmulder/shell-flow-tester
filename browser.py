@@ -4,6 +4,7 @@
 import argparse
 import html
 import io
+import json
 import logging
 import os
 import socket
@@ -18,7 +19,9 @@ from Xlib import X, XK, display
 from Xlib.ext import xtest
 
 
-from wire import FRAME_LENGTH, HEIGHT, INPUT, KEY, MAX_ZOOM, MIN_ZOOM, MOVE, PRESS, RELEASE, WIDTH, ZOOM
+from lab import TEXT_VIEWS
+from page_text import PAGE_TEXT
+from wire import HEIGHT, INPUT, KEY, MAX_ZOOM, MIN_ZOOM, MOVE, PRESS, RELEASE, WIDTH, ZOOM, pack_screen
 
 
 MICROSOFT_URL = "https://myaccount.microsoft.com/"
@@ -35,8 +38,76 @@ FIXTURE = """<!doctype html><body style="background:#fff; height:2000px">
 <script>
 window.onscroll = () => document.body.style.background = '#4466cc';
 document.querySelector('input').oninput = e => {
-  if (e.target.value === 'Test') document.body.style.background = '#dd4466';
+  if (e.target.value === 'Test') {
+    document.body.style.background = '#dd4466';
+    document.querySelector('#typing').textContent = 'Typing OK';
+  }
 };
+</script>"""
+
+FORM_FIXTURE = """<!doctype html><meta charset="utf-8">
+<title>Local sign-in rehearsal</title>
+<style>
+  body { margin: 0; padding: 1em; font: 16px sans-serif; background: #fff; color: #202020; }
+  form { max-width: 30em; margin: 0 auto; }
+  h1 { font-size: 1.5em; }
+  label, input, output { display: block; }
+  input { box-sizing: border-box; width: 100%; }
+  button { margin-top: .6em; }
+  input, button { font: inherit; }
+</style>
+<form>
+  <h1>Local sign-in rehearsal</h1>
+  <p id="instructions"></p>
+  <label for="sample"></label>
+  <input id="sample" autocomplete="off" maxlength="32">
+  <button type="submit">Next</button>
+  <output id="feedback" aria-live="polite"></output>
+  <output id="echo" aria-live="polite"></output>
+</form>
+<script>
+const form = document.querySelector("form");
+const input = form.querySelector("input");
+const label = form.querySelector("label");
+const instruction = form.querySelector("#instructions");
+const feedback = form.querySelector("#feedback");
+const echo = form.querySelector("#echo");
+const button = form.querySelector("button");
+const steps = [
+  ["Sample account", "text", "demo-user"],
+  ["Sample password", "password", "sample-pass"],
+  ["Number match", "text", "38"]
+];
+let step = 0;
+function prompt() {
+  const [name, type, sample] = steps[step];
+  label.textContent = name;
+  instruction.textContent = "Enter the sample shown here: " + sample;
+  input.type = type;
+  input.value = "";
+  echo.textContent = "";
+  button.textContent = step === steps.length - 1 ? "Finish" : "Next";
+  input.focus();
+}
+form.addEventListener("input", () => {
+  feedback.textContent = "";
+  echo.textContent = input.type === "text" && input.value ? "Sample input: " + input.value : "";
+});
+form.addEventListener("submit", event => {
+  event.preventDefault();
+  if (input.value !== steps[step][2]) {
+    feedback.textContent = "That sample did not match. Try again.";
+    input.focus();
+    return;
+  }
+  feedback.textContent = "";
+  if (++step < steps.length) {
+    prompt();
+  } else {
+    form.replaceChildren(Object.assign(document.createElement("h1"), {textContent: "Rehearsal complete"}));
+  }
+});
+prompt();
 </script>"""
 
 
@@ -45,12 +116,19 @@ class Browser:
         self.connection = connection
         self.connection.setblocking(False)
         self.fixture = options.fixture
+        self.form_fixture = options.form_fixture
+        self.assist = options.assist
+        self.min_font_size = options.min_font_size
         self.width, self.height = options.width, options.height
         self.zoom = options.zoom
         self.fallback_page = False
         self.received = bytearray()
         self.pending = memoryview(b"")
         self.previous = None
+        self.png = b""
+        self.lines = ()
+        self.sent_lines = None
+        self.text_pending = False
         self.closed = False
         self.window = None
         self.x11 = None
@@ -74,6 +152,8 @@ class Browser:
         self.window.move(0, 0)
         self.webview = WebKit2.WebView.new_with_context(WebKit2.WebContext.new_ephemeral())
         self.webview.get_settings().set_enable_developer_extras(False)
+        if self.min_font_size:
+            self.webview.get_settings().set_minimum_font_size(self.min_font_size)
         self.webview.set_zoom_level(self.zoom / 100)
         self.webview.connect("decide-policy", self.navigation)
         self.webview.connect("load-failed", self.load_failed)
@@ -89,10 +169,28 @@ class Browser:
         xwindow.set_input_focus(X.RevertToParent, X.CurrentTime)
         self.x11.flush()
         if self.fixture:
-            self.webview.load_html(FIXTURE, None)
+            self.webview.load_html(FORM_FIXTURE if self.form_fixture else FIXTURE, None)
         else:
             self.webview.load_uri(MICROSOFT_URL)
         GLib.timeout_add(100, self.capture)
+        if self.assist != "off":
+            GLib.timeout_add(200, self.read_page_text)
+
+    def read_page_text(self):
+        if self.closed:
+            return GLib.SOURCE_REMOVE
+        if not self.text_pending:
+            self.text_pending = True
+            self.webview.evaluate_javascript(PAGE_TEXT, -1, "shell-flow-text", None, None, self.page_text_ready)
+        return GLib.SOURCE_CONTINUE
+
+    def page_text_ready(self, view, result, _data=None):
+        self.text_pending = False
+        try:
+            value = view.evaluate_javascript_finish(result)
+            self.lines = tuple(json.loads(value.to_string()))
+        except (GLib.Error, TypeError, ValueError):
+            self.lines = ()
 
     def load_failed(self, view, _event, _uri, error):
         if error.matches(WebKit2.network_error_quark(), WebKit2.NetworkError.CANCELLED):
@@ -195,22 +293,30 @@ class Browser:
         if self.pending:
             return GLib.SOURCE_CONTINUE
         try:
-            capture = self.root.get_image(0, 0, self.width, self.height, X.ZPixmap, 0xffffffff)
-            # Xvfb uses BGRX for its little-endian 24-bit screen.
-            if capture.data != self.previous:
-                self.previous = capture.data
-                image = Image.frombytes("RGB", (self.width, self.height), capture.data, "raw", "BGRX")
-                encoded = io.BytesIO()
-                image.save(encoded, format="PNG", compress_level=1)
-                self.send_frame(encoded.getvalue())
+            changed = self.assist not in TEXT_VIEWS and self.capture_image()
+            if changed or self.lines != self.sent_lines:
+                self.send_frame(pack_screen(self.png, self.lines))
+                self.sent_lines = self.lines
         except (OSError, ValueError) as error:
             return self.stop(f"X11 capture failed: {error}")
         return GLib.SOURCE_CONTINUE
 
+    def capture_image(self):
+        capture = self.root.get_image(0, 0, self.width, self.height, X.ZPixmap, 0xffffffff)
+        if capture.data == self.previous:
+            return False
+        self.previous = capture.data
+        # Xvfb uses BGRX for its little-endian 24-bit screen.
+        image = Image.frombytes("RGB", (self.width, self.height), capture.data, "raw", "BGRX")
+        encoded = io.BytesIO()
+        image.save(encoded, format="PNG", compress_level=1)
+        self.png = encoded.getvalue()
+        return True
+
     def send_frame(self, frame):
         if self.closed:
             return
-        self.pending = memoryview(FRAME_LENGTH.pack(len(frame)) + frame)
+        self.pending = memoryview(frame)
         GLib.io_add_watch(self.connection.fileno(), GLib.PRIORITY_DEFAULT,
                           GLib.IO_OUT | GLib.IO_HUP | GLib.IO_ERR, self.write)
 
@@ -237,6 +343,9 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     parser = argparse.ArgumentParser()
     parser.add_argument("--fixture", action="store_true")
+    parser.add_argument("--form-fixture", action="store_true")
+    parser.add_argument("--assist", default="off")
+    parser.add_argument("--min-font-size", type=int, default=0)
     parser.add_argument("--width", type=int, default=WIDTH)
     parser.add_argument("--height", type=int, default=HEIGHT)
     parser.add_argument("--zoom", type=int, default=100)

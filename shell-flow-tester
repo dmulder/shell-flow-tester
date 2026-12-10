@@ -14,17 +14,20 @@ import subprocess
 import sys
 import tempfile
 import termios
+import textwrap
 import time
 import tty
 
-from lab import RATINGS, TEXT_RENDERERS, VIEWPORTS, build_cases, report
+from lab import RATINGS, TEXT_RENDERERS, TEXT_VIEWS, VIEWPORTS, build_cases, report, text_cases
 from terminal_io import CSI, KITTY_DELETE, ST, Input, Layout, capabilities, draw_image, position
-from wire import FrameReader, INPUT, MAX_ZOOM, MIN_ZOOM, ZOOM
+from wire import FrameReader, INPUT, MAX_ZOOM, MIN_ZOOM, ZOOM, unpack_screen
 
 
 HERE = Path(__file__).resolve().parent
-START = CSI + b"?1049h" + CSI + b"?25l" + CSI + b"?1003h" + CSI + b"?1006h"
+START = CSI + b"?1049h" + CSI + b"?25l"
+MOUSE_ON = CSI + b"?1003h" + CSI + b"?1006h"
 STOP = b"\x18" + ST + CSI + b"?1006l" + CSI + b"?1003l" + CSI + b"0m" + CSI + b"?25h" + CSI + b"?1049l"
+PANEL_ROWS = 8
 
 
 @contextmanager
@@ -50,7 +53,7 @@ def raw_terminal():
 
 
 @contextmanager
-def browser_session(options, log, size, zoom):
+def browser_session(options, log, size, zoom, assist, min_font_size, form):
     with tempfile.TemporaryDirectory(prefix="shell-flow-") as runtime:
         env = os.environ.copy()
         for name in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS"):
@@ -67,10 +70,12 @@ def browser_session(options, log, size, zoom):
                 "dbus-run-session", "--", "xvfb-run", "-a", "-s",
                 f"-screen 0 {size[0]}x{size[1]}x24 -nolisten tcp -noreset", "/usr/bin/python3",
                 str(HERE / "browser.py"), "--width", str(size[0]), "--height", str(size[1]),
-                "--zoom", str(zoom),
+                "--zoom", str(zoom), "--assist", assist, "--min-font-size", str(min_font_size),
             ]
             if options.fixture:
                 command.append("--fixture")
+            if form:
+                command.append("--form-fixture")
             worker = subprocess.Popen(command, stdin=server, stdout=subprocess.DEVNULL,
                                       stderr=log if log is not None else subprocess.DEVNULL,
                                       env=env, start_new_session=True)
@@ -96,17 +101,22 @@ def browser_session(options, log, size, zoom):
                     worker.wait()
 
 
-def chrome(layout, renderer, fixture, loading, zoom, label):
+def chrome(layout, renderer, fixture, loading, zoom, label, assist, form):
     if layout is None:
         return CSI + b"2J" + CSI + b"HResize the terminal or press Ctrl+Q."
     title = label or ("Local browser check" if fixture else "Microsoft work or school sign-in")
-    first_line = (f"{title}  [{renderer}]  "
+    mode = TEXT_VIEWS.get(assist, renderer)
+    first_line = (f"{title}  [{mode}]  "
                   f"{layout.frame_width}x{layout.frame_height}  Zoom {zoom}%").encode()[:layout.screen_cols]
     status = b"Ctrl+Q: done | F2: renderer | F3/F4: zoom +/-"
+    if assist in TEXT_VIEWS:
+        status = b"Tab/Shift+Tab: move focus | Enter: submit | Ctrl+Q: done"
     steps = b""
     if label:
         status = b"F5 clear+input | F6 input issue | F7 blurry | F8 blank | Ctrl+Q stop"
-        steps = position(1, 0) + b"Read the small text, click Change color, and type Test"[:layout.screen_cols]
+        instruction = (b"Use Tab/Shift+Tab for focus and Enter to submit. Rate when done."
+                       if form else b"Read the small text, click Change color, and type Test")
+        steps = position(1, 0) + instruction[:layout.screen_cols]
     if loading:
         # Leave the rating controls available even on a broken renderer.
         steps = position(1, 0) + b"Starting browser..."
@@ -114,30 +124,84 @@ def chrome(layout, renderer, fixture, loading, zoom, label):
             position(layout.screen_rows - 1, 0) + status[:layout.screen_cols])
 
 
-def run(fd, browser, renderer, cell, fixture, size, zoom, stopped, sixel_limit, label=None):
+def page_line(item):
+    kind, label, focused = item
+    prefix = "> " if focused else "- "
+    if kind == "password":
+        return f"{prefix}{label}  [ password hidden ]"
+    if kind == "field":
+        return f"{prefix}{label}  [_______________]"
+    if kind in ("button", "link"):
+        return f"{prefix}[ {label} ]"
+    return f"Focus: {label}" if kind == "focus" else label
+
+
+def dialog_lines(items, width, rows):
+    border = b"+" + b"-" * (width - 2) + b"+"
+    heading = next((label for kind, label, _ in items if kind == "heading"), "Browser form")
+    content = [heading, ""]
+    content.extend(page_line(item) for item in items if item[0] in ("field", "password", "button", "link"))
+    content.append("")
+    content.extend(page_line(item) for item in items if item[0] in ("status", "focus", "text"))
+    if not items:
+        content.append("Waiting for visible page text...")
+    lines = [line for paragraph in content for line in (textwrap.wrap(paragraph, width=width - 4) or [""])]
+    body = [b"| " + line.encode()[:width - 4].decode(errors="ignore").encode() for line in lines[:rows - 2]]
+    return [border, *body, border]
+
+
+def page_panel(items, layout, assist):
+    rows = layout.screen_rows - 3 if assist in TEXT_VIEWS else PANEL_ROWS
+    width = min(layout.screen_cols - 1, 76)
+    if assist == "dialog":
+        content = dialog_lines(items, width, rows)
+    else:
+        content = [page_line(item).encode() for item in items] or [b"Waiting for visible page text..."]
+    parts = []
+    for index in range(rows):
+        line = content[index] if index < len(content) else b""
+        # Leave the last column free to avoid wrapping. Truncate without splitting UTF-8.
+        clipped = line if assist == "dialog" else line[:layout.screen_cols - 1].decode(errors="ignore").encode()
+        row = 2 + index
+        parts.extend((position(row, 0), CSI + b"2K", clipped))
+        if assist == "dialog" and line.startswith(b"|"):
+            parts.extend((position(row, width - 1), b"|"))
+    return b"".join(parts)
+
+
+def run(fd, browser, renderer, cell, fixture, size, zoom, stopped, sixel_limit,
+        label=None, assist="off", form=False):
     reader = FrameReader()
     keys = Input(lab_mode=label is not None)
     pending_input = bytearray()
     output = memoryview(b"")
     latest = None
-    layout = Layout.for_terminal(fd, cell, size, sixel_limit if renderer == "sixel" else None)
+    lines = ()
+    header_rows = 2 + PANEL_ROWS if assist == "panel" else 2
+    layout = None
     renderers = TEXT_RENDERERS if renderer in TEXT_RENDERERS else (renderer, *TEXT_RENDERERS)
     repaint = False
+    repaint_text = assist != "off"
     clear = True
     last_draw = 0.0
     while not stopped() and not keys.done:
         now = time.monotonic()
-        current_layout = Layout.for_terminal(fd, cell, size, sixel_limit if renderer == "sixel" else None)
+        current_layout = Layout.for_terminal(fd, cell, size, sixel_limit if renderer == "sixel" else None,
+                                             header_rows=header_rows)
         if current_layout != layout:
             layout, clear = current_layout, True
-            repaint = latest is not None
-        if not output and (clear or (repaint and layout and now - last_draw >= 0.10)):
+            repaint = bool(latest)
+        if not output and (clear or (layout and (repaint_text or (repaint and now - last_draw >= 0.10)))):
             block = b""
             if clear:
                 if "kitty" in renderers:
                     block += KITTY_DELETE
-                block += chrome(layout, renderer, fixture, latest is None, zoom, label)
+                block += chrome(layout, renderer, fixture, latest is None, zoom, label, assist, form)
                 clear = False
+                repaint_text = assist != "off"
+            if repaint_text and layout:
+                block += page_panel(lines, layout, assist)
+                repaint_text = False
             if repaint and layout:
                 block += draw_image(latest, layout, renderer)
                 repaint = False
@@ -155,22 +219,23 @@ def run(fd, browser, renderer, cell, fixture, size, zoom, stopped, sixel_limit, 
                 break
         else:
             data = None
-        pending_input.extend(keys.feed(data or b"", layout, time.monotonic()))
+        pending_input.extend(keys.feed(data or b"", None if assist in TEXT_VIEWS else layout, time.monotonic()))
         if keys.done:
             break
         for action in keys.actions:
             if label:
                 return RATINGS[action]
             if action == 0xffbf:
-                renderer = renderers[(renderers.index(renderer) + 1) % len(renderers)]
-                clear, repaint = True, latest is not None
+                if assist not in TEXT_VIEWS:
+                    renderer = renderers[(renderers.index(renderer) + 1) % len(renderers)]
+                    clear, repaint = True, bool(latest)
             elif latest is not None:
                 amount = 25 if action == 0xffc0 else -25
                 new_zoom = max(MIN_ZOOM, min(MAX_ZOOM, zoom + amount))
                 if new_zoom != zoom:
                     zoom = new_zoom
                     pending_input.extend(INPUT.pack(ZOOM, 0, 0, zoom))
-                    clear, repaint = True, True
+                    clear, repaint = True, bool(latest)
         keys.actions.clear()
         if len(pending_input) > 65536:
             raise RuntimeError("Browser input queue stopped draining.")
@@ -182,12 +247,15 @@ def run(fd, browser, renderer, cell, fixture, size, zoom, stopped, sixel_limit, 
             if data == b"":
                 raise RuntimeError("The browser process closed. Try --debug for startup messages.")
             if data:
-                png = reader.feed(data)
-                if png is not None:
+                packet = reader.feed(data)
+                if packet is not None:
+                    png, text = unpack_screen(packet)
                     if latest is None:
                         clear = True
+                    repaint |= bool(png) and png != latest
+                    repaint_text |= assist != "off" and text != lines
                     latest = png
-                    repaint = True
+                    lines = text
         if fd in writable and output:
             try:
                 output = output[os.write(fd, output):]
@@ -219,6 +287,12 @@ def main():
     parser.add_argument("--zoom", type=zoom_percent, metavar="PERCENT",
                         help="browser page zoom (default: 125 for ANSI, 100 for image protocols)")
     parser.add_argument("--diagnose", action="store_true", help="show terminal capabilities without opening a browser")
+    parser.add_argument("--assist", choices=("off", "panel", *TEXT_VIEWS), default="off",
+                        help="show readable page text alongside or instead of browser pixels")
+    parser.add_argument("--min-font-size", type=int, metavar="PX", default=0,
+                        help="set WebKit's minimum page font size")
+    parser.add_argument("--suite", choices=("graphics", "text"), default="graphics",
+                        help="choose the lab trials (default: graphics)")
     experiment = parser.add_mutually_exclusive_group()
     experiment.add_argument("--lab", action="store_true", help="compare and rate browser display profiles")
     experiment.add_argument("--fixture", action="store_true", help="show a local interactive test page")
@@ -226,10 +300,17 @@ def main():
     args = parser.parse_args()
     if os.geteuid() == 0:
         parser.error("run this experiment as a regular user with a controlling terminal")
+    if not 0 <= args.min_font_size <= 48:
+        parser.error("--min-font-size must be between 0 and 48")
+    if args.suite != "graphics" and not args.lab:
+        parser.error("--suite requires --lab")
+    if args.assist in TEXT_VIEWS and args.renderer != "auto":
+        parser.error("the selected view uses terminal text, so omit --renderer")
     if args.renderer == "sixel" and not args.diagnose and not shutil.which("img2sixel"):
         parser.error("--renderer sixel requires img2sixel from libsixel-bin")
-    if args.lab and (args.diagnose or args.viewport or args.zoom or args.renderer in TEXT_RENDERERS):
-        parser.error("--lab selects the text renderers, viewport and zoom. Run --diagnose separately.")
+    if args.lab and (args.diagnose or args.viewport or args.zoom or args.assist != "off" or args.min_font_size
+                     or args.renderer in TEXT_RENDERERS or (args.suite == "text" and args.renderer != "auto")):
+        parser.error("--lab selects its own display settings. Run --diagnose separately.")
     if args.lab:
         args.fixture = True
     interrupted = False
@@ -244,7 +325,11 @@ def main():
     log = tempfile.TemporaryFile() if args.debug else None
     try:
         with raw_terminal() as fd:
-            renderer, cell, kitty, sixel, sixel_limit = capabilities(fd, "auto" if args.diagnose or args.lab else args.renderer)
+            if args.assist in TEXT_VIEWS and not args.diagnose:
+                renderer, cell, kitty, sixel, sixel_limit = "quadrant", (8, 16), False, False, None
+            else:
+                requested = "auto" if args.diagnose or args.lab else args.renderer
+                renderer, cell, kitty, sixel, sixel_limit = capabilities(fd, requested)
             if interrupted:
                 return 0
             renderer_confirmed = {"kitty": kitty, "sixel": sixel}.get(args.renderer, True)
@@ -265,17 +350,19 @@ def main():
             layout = Layout.for_terminal(fd, cell, size, sixel_limit if renderer == "sixel" else None)
             if not args.diagnose:
                 try:
-                    os.write(fd, START)
+                    os.write(fd, START + (b"" if args.assist in TEXT_VIEWS else MOUSE_ON))
                     os.set_blocking(fd, False)
                     if args.lab:
-                        cases = build_cases(native)
+                        form = args.suite == "text"
+                        cases = text_cases() if form else build_cases(native)
                         for index, case in enumerate(cases, 1):
                             if interrupted:
                                 break
-                            with browser_session(args, log, case.size, case.zoom) as browser:
+                            with browser_session(args, log, case.size, case.zoom, case.assist,
+                                                 case.min_font_size, form) as browser:
                                 rating = run(fd, browser, case.renderer, cell, True, case.size, case.zoom,
                                              lambda: interrupted, sixel_limit,
-                                             label=f"{index}/{len(cases)} {case.name}")
+                                             label=f"{index}/{len(cases)} {case.name}", assist=case.assist, form=form)
                             if rating is None:
                                 break
                             ratings.append(rating)
@@ -284,8 +371,10 @@ def main():
                             os.write(fd, b"\x18" + ST + (KITTY_DELETE if case.renderer == "kitty" else b""))
                             os.set_blocking(fd, False)
                     else:
-                        with browser_session(args, log, size, zoom) as browser:
-                            run(fd, browser, renderer, cell, args.fixture, size, zoom, lambda: interrupted, sixel_limit)
+                        form = args.fixture and (args.assist != "off" or args.min_font_size > 0)
+                        with browser_session(args, log, size, zoom, args.assist, args.min_font_size, form) as browser:
+                            run(fd, browser, renderer, cell, args.fixture, size, zoom, lambda: interrupted,
+                                sixel_limit, assist=args.assist, form=form)
                 finally:
                     os.set_blocking(fd, True)
                     try:
